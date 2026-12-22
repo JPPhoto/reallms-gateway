@@ -116,7 +116,7 @@ def test_undecodable_api_key_file_is_a_config_error(tmp_path):
     text = '[gateway.upstream]\napi_key_file = "key.txt"\n'
     with pytest.raises(ConfigError, match="api_key_file"):
         load_config(write(tmp_path, text, keys=False))
-    def test_host_and_port_are_honored(tmp_path):
+def test_host_and_port_are_honored(tmp_path):
     text = MINIMAL + '\nhost = "localhost"\nport = 9999\n'
     config = load_config(write(tmp_path, text))
     assert config.host == "localhost"
