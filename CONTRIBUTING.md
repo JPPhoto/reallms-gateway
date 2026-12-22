@@ -39,6 +39,8 @@ you open a pull request:
 npx --yes jscpd@5.4.3 src tests --min-tokens 50 --exit-code
 ```
 
+The Makefile wraps these checks as `make test` and `make jscpd`, and adds `make coverage` for a coverage report.
+
 The first is the test suite; the second is the copy-paste gate, which fails on
 duplicated code. Every tracked text file must also end with a trailing newline;
 the CI gate rejects files that do not.
