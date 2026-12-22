@@ -85,7 +85,7 @@ def test_other_sections_are_rejected_as_unknown(tmp_path, section):
         "[gateway]\nselection_policy_overrides = []\n",
         '[gateway.model_groups]\ng = ""\n',
         "[gateway.model_groups]\ng = 1\n",
-        '[gateway.model_groups]\ng = "["\n',
+        '[gateway.model_groups]\ng = "regex:["\n',
         "[gateway.destinations]\nd = 1\n",
         "[gateway.destinations.d]\nbase_url = 1\n",
         "[gateway.destinations.d]\napi_key_file = 1\n",
