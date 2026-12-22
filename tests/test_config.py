@@ -59,7 +59,64 @@ def test_other_sections_are_rejected_as_unknown(tmp_path, section):
         load_config(write(tmp_path, text))
 
 
-def test_host_and_port_are_honored(tmp_path):
+
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "gateway = 1\n",
+        '[gateway]\nhost = 123\n',
+        '[gateway]\nhost = ""\n',
+        "[gateway]\nport = true\n",
+        '[gateway]\nport = "8083"\n',
+        "[gateway]\nport = 1.5\n",
+        "[gateway]\nmax_request_mib = true\n",
+        '[gateway]\nmax_request_mib = "16"\n',
+        '[gateway]\nbody_read_timeout_seconds = "30"\n',
+        "[gateway]\nbody_read_timeout_seconds = true\n",
+        "[gateway]\nconnect_timeout_seconds = inf\n",
+        "[gateway]\nheartbeat_interval_seconds = nan\n",
+        "[gateway]\ndegradation_policy = 1\n",
+        "[gateway]\nselection_policy = 1\n",
+        '[gateway]\nmodel_groups = "x"\n',
+        "[gateway]\ndestinations = []\n",
+        "[gateway]\nupstream = []\n",
+        "[gateway]\nselection_policy_overrides = []\n",
+        '[gateway.model_groups]\ng = ""\n',
+        "[gateway.model_groups]\ng = 1\n",
+        '[gateway.model_groups]\ng = "["\n',
+        "[gateway.destinations]\nd = 1\n",
+        "[gateway.destinations.d]\nbase_url = 1\n",
+        "[gateway.destinations.d]\napi_key_file = 1\n",
+        '[gateway.destinations.d]\napi_key_file = ""\n',
+        "[gateway.destinations.d]\npriority = true\n",
+        "[gateway.destinations.d]\npriority = 1.5\n",
+        "[gateway.destinations.d]\nunknown = 1\n",
+        "[gateway.upstream]\napi_key_file = 1\n",
+        "[gateway.upstream]\nunknown = 1\n",
+        "[gateway.model_keys]\nm = 1\n",
+        '[gateway.model_keys]\nm = ""\n',
+    ],
+)
+def test_wrong_type_and_defensive_branches_are_config_errors(tmp_path, text):
+    with pytest.raises(ConfigError):
+        load_config(write(tmp_path, text))
+
+
+def test_undecodable_config_file_is_a_config_error(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_bytes(b"[gateway]\nhost = '\xff'\n")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_undecodable_api_key_file_is_a_config_error(tmp_path):
+    (tmp_path / "key.txt").write_bytes(b"\xff\xfe-secret\n")
+    text = '[gateway.upstream]\napi_key_file = "key.txt"\n'
+    with pytest.raises(ConfigError, match="api_key_file"):
+        load_config(write(tmp_path, text, keys=False))
+    def test_host_and_port_are_honored(tmp_path):
     text = MINIMAL + '\nhost = "localhost"\nport = 9999\n'
     config = load_config(write(tmp_path, text))
     assert config.host == "localhost"
