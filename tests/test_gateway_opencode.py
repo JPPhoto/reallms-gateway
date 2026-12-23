@@ -1104,3 +1104,49 @@ def test_merged_destination_request_url_is_origin_v1_root():
     assert len(candidates) == 1
     assert candidates[0].request_url == "http://p.invalid:1/v1"
     assert candidates[0].request_url.count("/v1") == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"providers": []},
+        {"providers": {"p": []}},
+        {"providers": {"": {}}},
+        {"providers": {"p": {"settings": []}}},
+        {"providers": {"p": {"settings": {"baseURL": 1}}}},
+        {"providers": {"p": {"settings": {"baseURL": ""}}}},
+        {"providers": {"p": {"models": []}}},
+        {"providers": {"p": {"models": {"": {}}}}},
+        {"providers": {"p": {"models": {"m": []}}}},
+    ],
+)
+def test_opencode_wrong_type_branches_are_config_errors(tmp_path, payload):
+    from reallms_gateway.gateway.opencode import ingest_opencode_configs
+
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        ingest_opencode_configs([path])
+
+
+def test_opencode_undecodable_file_is_a_config_error(tmp_path):
+    from reallms_gateway.gateway.opencode import ingest_opencode_configs
+
+    path = tmp_path / "opencode.json"
+    path.write_bytes(b"\xff\xfe{}")
+    with pytest.raises(ConfigError, match="opencode"):
+        ingest_opencode_configs([path])
+
+
+@pytest.mark.parametrize("context", [True, "1000", 0, -1, 1.5])
+def test_opencode_wrong_type_context_hint_is_ignored(tmp_path, context):
+    from reallms_gateway.gateway.opencode import ingest_opencode_configs
+
+    payload = {"providers": {"p": {"models": {"m": {
+        "limit": {"context": context},
+        "capabilities": {"reasoning": {"supported": "yes"}},
+    }}}}}
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert ingest_opencode_configs([path])["p"]["models"]["m"] == {}

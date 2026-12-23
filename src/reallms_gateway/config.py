@@ -232,8 +232,8 @@ def _read_api_key(path: Path, what: str) -> str:
     if not path.is_file():
         raise ConfigError(f"{what}: key file not found: {path}")
     try:
-        lines = path.read_text().splitlines()
-    except OSError as exc:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"{what}: cannot read key file {path}: {exc}") \
             from exc
     for line in lines:
@@ -275,10 +275,10 @@ def load_config(path: str | Path) -> Config:
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         # The stdlib message already carries line/column information.
         raise ConfigError(f"malformed TOML in {path}: {exc}") from exc
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"cannot read config file {path}: {exc}") from exc
 
     if not isinstance(data, dict):
