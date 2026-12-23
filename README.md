@@ -658,3 +658,9 @@ to be readable inside the container.
 .venv/bin/python -m pytest -q                 # full suite (479 passed, 3 skipped)
 jscpd src tests --min-tokens 50               # duplication gate (CI runs it)
 ```
+
+The dev extra includes coverage tooling. To show untested source lines, run:
+
+```bash
+.venv/bin/python -m pytest --cov=reallms_gateway --cov-report=term-missing
+```

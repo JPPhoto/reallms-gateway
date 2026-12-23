@@ -250,6 +250,39 @@ def test_providers_not_an_object_fails_naming_file(tmp_path):
         ingest_opencode_configs([str(bad)])
 
 
+@pytest.mark.parametrize("data, message", [
+    ([], "root must be an object"),
+    ({"providers": {"": {}}}, "must be a named object"),
+    ({"providers": {"p": []}}, "must be a named object"),
+    ({"providers": {"p": {"settings": []}}},
+     "settings.*must be an object"),
+    ({"providers": {"p": {"settings": {"baseURL": ""}}}},
+     "baseURL.*must be a non-empty string"),
+    ({"providers": {"p": {"settings": {"baseURL": 123}}}},
+     "baseURL.*must be a non-empty string"),
+    ({"providers": {"p": {"models": {"": {}}}}},
+     "empty model-ID key"),
+])
+def test_invalid_ingestion_shapes_are_rejected(tmp_path, data, message):
+    from reallms_gateway.gateway.opencode import ingest_opencode_configs
+
+    path = write_opencode(tmp_path, "invalid-shape.json", json.dumps(data))
+    with pytest.raises(ConfigError, match=message) as error:
+        ingest_opencode_configs([str(path)])
+    assert path.name in str(error.value)
+
+
+def test_provider_settings_without_url_stays_non_candidate(tmp_path):
+    from reallms_gateway.gateway.opencode import (
+        ingest_opencode_configs, merge_providers)
+
+    data = {"providers": {"p": {"settings": {}, "models": {"m": {}}}}}
+    path = write_opencode(tmp_path, "no-url.json", json.dumps(data))
+    providers = ingest_opencode_configs([str(path)])
+    assert providers["p"] == {"base_url": None, "models": {"m": {}}}
+    assert merge_providers([], providers).destinations == ()
+
+
 def test_models_as_list_is_rejected_naming_file(tmp_path):
     # Wire contract: "`models` as a list: not
     # accepted; observed object form only." A future relaxation to

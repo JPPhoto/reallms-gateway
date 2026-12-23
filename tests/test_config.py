@@ -52,6 +52,32 @@ def test_gateway_section_is_required(tmp_path):
         load_config(write(tmp_path, ""))
 
 
+@pytest.mark.parametrize("text, message", [
+    ('gateway = "not a table"', r"\[gateway\] must be a table"),
+    (MINIMAL + 'port = true', "port: must be an integer"),
+    (MINIMAL + 'max_request_mib = true', "max_request_mib: must be a number"),
+    (MINIMAL + 'host = ""', "host: must be a non-empty string"),
+    (MINIMAL + 'selection_policy_overrides = []',
+     "selection_policy_overrides.*must be a table"),
+    (MINIMAL + '[gateway.selection_policy_overrides]\n"" = "precedence"',
+     "presented names must be non-empty strings"),
+    (MINIMAL + '[gateway.selection_policy_overrides]\nmodel = true',
+     "model.*must be a non-empty string"),
+    (MINIMAL + 'upstream = []', "upstream.*must be a table"),
+    (MINIMAL + '[gateway.upstream]\napi_key_file = ""',
+     "api_key_file: must be a non-empty string"),
+    (MINIMAL + '[gateway.upstream]\nmodel_keys = []',
+     "model_keys.*must be a table"),
+    (MINIMAL + '[gateway.upstream.model_keys]\n"" = "key.txt"',
+     "presented names must be non-empty strings"),
+    (MINIMAL + '[gateway.upstream.model_keys]\nmodel = false',
+     "model.*must be a non-empty string"),
+])
+def test_wrong_typed_config_values_are_rejected(tmp_path, text, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write(tmp_path, text))
+
+
 @pytest.mark.parametrize("section", ["proxy", "cache", "models"])
 def test_other_sections_are_rejected_as_unknown(tmp_path, section):
     text = MINIMAL + f"\n[{section}]\nx = 1\n"
