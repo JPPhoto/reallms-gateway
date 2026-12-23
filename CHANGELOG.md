@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-23
+
+### Added
+
+- `Operating System :: Microsoft :: Windows` package classifier, matching
+  the documented platform support.
+- Windows CI coverage: the test workflow runs on a Windows runner alongside
+  Linux.
+
+### Fixed
+
+- Startup on platforms without SIGHUP (e.g. native Windows). The gateway now
+  starts with a warning that live reload is unavailable; restart it to apply
+  configuration changes.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added
