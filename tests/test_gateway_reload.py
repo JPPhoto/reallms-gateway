@@ -324,6 +324,7 @@ async def test_reload_new_requests_use_v2_inflight_completes_on_v1(tmp_path):
 # -- (b) SIGHUP wiring: ONE test - a real signal schedules the reload task -----
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="requires POSIX SIGHUP")
 async def test_sighup_schedules_reload_task(monkeypatch, tmp_path, capsys):
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
@@ -353,6 +354,50 @@ async def test_sighup_schedules_reload_task(monkeypatch, tmp_path, capsys):
     assert [d.base_url
             for d in state.current.registry.destinations] == [
         "http://d2.invalid:2"]
+
+
+@pytest.mark.parametrize("sighup_available", [False, True])
+async def test_lifespan_without_signal_support(monkeypatch, tmp_path, caplog,
+                                               sighup_available):
+    """Windows and loops lacking signal handlers still start and stop normally."""
+    config_path = write_base_config(tmp_path, V1)
+    state = _state_for(config_path)
+    state.on_sighup = entry._make_sighup_handler(state, str(config_path))
+    loop = asyncio.get_running_loop()
+
+    def add_handler(*args):
+        if not sighup_available:
+            pytest.fail("signal registration attempted without SIGHUP")
+        raise NotImplementedError("loop does not implement signal handlers")
+
+    def remove_handler(*args):
+        pytest.fail("attempted to remove a signal handler that was never installed")
+
+    if sighup_available:
+        # A synthetic signal number is enough: the fake loop never registers it.
+        monkeypatch.setattr(signal, "SIGHUP", signal.SIGINT, raising=False)
+    else:
+        monkeypatch.delattr(signal, "SIGHUP", raising=False)
+    monkeypatch.setattr(loop, "add_signal_handler", add_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", remove_handler)
+
+    # Stub the probe scheduler so no network or real simulator is involved.
+    events = []
+    monkeypatch.setattr(state.current.scheduler, "start", lambda: events.append("start"))
+
+    async def stop():
+        events.append("stop")
+
+    monkeypatch.setattr(state.current.scheduler, "stop", stop)
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
+    async with app.router.lifespan_context(app):
+        assert state.scheduler_started is True
+        assert state.shutting_down is False
+    assert events == ["start", "stop"]
+    assert state.shutting_down is True
+    assert state.scheduler_started is False
+    assert "SIGHUP reload unavailable" in caplog.text
+    assert "restart" in caplog.text
 
 
 # -- rapid SIGHUPs serialize: queue, one reload task at a time (pinned) --------

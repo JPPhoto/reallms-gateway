@@ -124,11 +124,12 @@ friendly names instead of the backend's raw model IDs.
 ### Platform support
 
 The gateway is a plain Python 3.12+ service built on FastAPI, Uvicorn, and
-HTTPX, with no OS-specific code paths. Live config reload uses SIGHUP, a Unix
-signal with no Windows equivalent and no fallback - on Windows a config change
-requires a restart. The Docker deployment assumes a Linux container (on
-Windows/macOS that is Docker Desktop's Linux VM). Windows support is not
-formally tested; if you run the gateway there, please report what you find.
+HTTPX. Live config reload uses SIGHUP, a Unix signal with no Windows equivalent.
+If SIGHUP or signal-handler registration is unavailable, the gateway logs a
+warning and serves normally; restart it to apply configuration changes. Native
+Windows (Python 3.12) startup, model listing and chat against a local synthetic
+backend, and restart-to-reload have been tested. The Docker deployment assumes
+a Linux container (on Windows/macOS that is Docker Desktop's Linux VM).
 
 ## Installation
 

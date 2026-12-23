@@ -661,8 +661,8 @@ def main(argv: list[str] | None = None) -> int:
     state = AppState(current=snapshot,
                      log_level=config.gateway_log_level)
     # SIGHUP schedules the serialized reload on the serving loop (the
-    # app lifespan registers the handler; Linux target - no
-    # Windows fallback machinery).
+    # app lifespan registers the handler when supported; otherwise
+    # config changes require a restart).
     state.on_sighup = _make_sighup_handler(state, args.config)
 
     # Startup disclosure ONCE (the POLICY, not health state;

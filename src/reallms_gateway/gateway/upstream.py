@@ -593,13 +593,22 @@ def create_gateway_app(
         # only). Startup starts the CURRENT holder's scheduler;
         # shutdown stops whatever is current after any reload swap.
         loop = None
+        sighup = getattr(signal, "SIGHUP", None)
         if state.on_sighup is not None:
-            # SIGHUP registers on the SERVING loop (the only point a
-            # loop exists under uvicorn.run); the handler schedules the
-            # reload task. Linux target: SIGHUP has no Windows
-            # equivalent - no fallback machinery.
-            loop = asyncio.get_running_loop()
-            loop.add_signal_handler(signal.SIGHUP, state.on_sighup)
+            # Register on the SERVING loop only if the platform and
+            # event loop support SIGHUP. Remember only a successful
+            # registration so shutdown never removes a missing handler.
+            if sighup is not None:
+                serving_loop = asyncio.get_running_loop()
+                try:
+                    serving_loop.add_signal_handler(sighup, state.on_sighup)
+                except NotImplementedError:
+                    pass
+                else:
+                    loop = serving_loop
+            if loop is None:
+                logging.getLogger(__name__).warning(
+                    "SIGHUP reload unavailable; restart to apply configuration changes")
         if state.current.scheduler is not None \
                 and not state.scheduler_started:
             state.current.scheduler.start()
@@ -608,7 +617,7 @@ def create_gateway_app(
             yield
         finally:
             if loop is not None:
-                loop.remove_signal_handler(signal.SIGHUP)
+                loop.remove_signal_handler(sighup)
             # Set BEFORE the stop await - a reload paused at its own
             # old-scheduler stop resumes with a stale was_started=True
             # and must not start the replacement (the swap itself stays
