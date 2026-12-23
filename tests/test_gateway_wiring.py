@@ -197,6 +197,24 @@ def test_serve_mode_config_error_exits_2_cleanly(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+@pytest.mark.parametrize("bake", [False, True])
+def test_invalid_utf8_config_exits_2_cleanly(tmp_path, capsys, bake):
+    from reallms_gateway import __main__ as entry
+
+    path = tmp_path / "invalid-utf8.toml"
+    original = b"[gateway]\n# \xff\n"
+    path.write_bytes(original)
+    args = ["--config", str(path)]
+    if bake:
+        args += ["--merge-opencode-config", str(tmp_path / "opencode.json")]
+    assert entry.main(args) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("configuration error:")
+    assert "invalid-utf8.toml" in err
+    assert "Traceback" not in err
+    assert path.read_bytes() == original
+
+
 # -- startup disclosure hook (once, all elements, sanitized) -----------------------
 
 

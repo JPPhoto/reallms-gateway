@@ -239,6 +239,14 @@ def test_malformed_toml_is_config_error(tmp_path):
         load_config(write(tmp_path, "[gateway\nhost=1"))
 
 
+def test_invalid_utf8_is_config_error(tmp_path):
+    path = tmp_path / "invalid-utf8.toml"
+    path.write_bytes(b"[gateway]\n# \xff\n")
+    with pytest.raises(ConfigError, match="invalid-utf8.toml") as error:
+        load_config(path)
+    assert "UTF-8" in str(error.value)
+
+
 def test_max_request_mib_knob(tmp_path):
     text = MINIMAL.replace("[gateway]",
                            "[gateway]\nmax_request_mib = 2")
