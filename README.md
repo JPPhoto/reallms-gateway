@@ -658,3 +658,15 @@ to be readable inside the container.
 .venv/bin/python -m pytest -q                 # full suite (479 passed, 3 skipped)
 jscpd src tests --min-tokens 50               # duplication gate (CI runs it)
 ```
+
+To run the newline and duplication gates before each commit, install the
+optional pre-commit hooks (Node.js and `npx` are required for `jscpd`):
+
+```bash
+uv pip install --python .venv/bin/python pre-commit
+.venv/bin/pre-commit install
+.venv/bin/pre-commit run --all-files
+```
+
+The duplication hook runs against both `src` and `tests`, matching CI, even
+when only a subset of files is staged.

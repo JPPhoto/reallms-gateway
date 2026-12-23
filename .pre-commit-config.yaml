@@ -1,0 +1,13 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: end-of-file-fixer
+  - repo: local
+    hooks:
+      - id: jscpd
+        name: jscpd duplication gate
+        entry: npx --yes jscpd@5.4.3 src tests --min-tokens 50 --exit-code
+        language: system
+        pass_filenames: false
+        always_run: true
