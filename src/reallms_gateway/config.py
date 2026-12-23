@@ -278,6 +278,12 @@ def load_config(path: str | Path) -> Config:
     except tomllib.TOMLDecodeError as exc:
         # The stdlib message already carries line/column information.
         raise ConfigError(f"malformed TOML in {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        # tomllib decodes the file as UTF-8 first; a stray non-UTF-8
+        # byte raises UnicodeDecodeError, which is neither a
+        # TOMLDecodeError nor an OSError.
+        raise ConfigError(
+            f"config file {path} is not valid UTF-8: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read config file {path}: {exc}") from exc
 
