@@ -411,6 +411,11 @@ async def test_lifespan_signal_registration_runtime_error_propagates(
     state = _state_for(config_path)
     state.on_sighup = entry._make_sighup_handler(state, str(config_path))
     loop = asyncio.get_running_loop()
+    # Registration is only attempted where the platform HAS SIGHUP;
+    # force the precondition so this pin tests the LOOP's behavior,
+    # not the host platform's. A synthetic number is enough: the fake
+    # loop never registers it.
+    monkeypatch.setattr(signal, "SIGHUP", signal.SIGINT, raising=False)
 
     def add_handler(*args):
         raise RuntimeError("loop does not support signal handlers")
