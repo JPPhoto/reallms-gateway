@@ -400,6 +400,29 @@ async def test_lifespan_without_signal_support(monkeypatch, tmp_path, caplog,
     assert "restart" in caplog.text
 
 
+async def test_lifespan_signal_registration_runtime_error_propagates(
+        monkeypatch, tmp_path):
+    """A RuntimeError from add_signal_handler is a real misconfiguration
+    (loop not running, not the main thread) and must surface; only
+    NotImplementedError degrades gracefully. Pins the narrowness of the
+    production catch: broadening it would pass the degradation cases
+    above while swallowing real errors."""
+    config_path = write_base_config(tmp_path, V1)
+    state = _state_for(config_path)
+    state.on_sighup = entry._make_sighup_handler(state, str(config_path))
+    loop = asyncio.get_running_loop()
+
+    def add_handler(*args):
+        raise RuntimeError("loop does not support signal handlers")
+
+    monkeypatch.setattr(loop, "add_signal_handler", add_handler)
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
+    with pytest.raises(RuntimeError,
+                       match="does not support signal handlers"):
+        async with app.router.lifespan_context(app):
+            pass
+
+
 # -- rapid SIGHUPs serialize: queue, one reload task at a time (pinned) --------
 
 

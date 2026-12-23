@@ -16,6 +16,7 @@ FIRST-CLASS destinations; the old ``--opencode-config`` flag is GONE
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -871,6 +872,8 @@ def test_bake_completes_dangling_last_line(tmp_path, monkeypatch):
     assert calls == []
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="Windows has no POSIX file-mode bits")
 def test_bake_preserves_config_file_mode(tmp_path, monkeypatch):
     # The temp file is created 0600 and os.replace carries that mode
     # onto the config - a bake must PRESERVE the original file's mode
@@ -891,6 +894,8 @@ def test_bake_preserves_config_file_mode(tmp_path, monkeypatch):
     assert calls == []
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="symlinks need admin or developer mode on Windows")
 def test_bake_symlinked_config_updates_the_target(tmp_path, monkeypatch):
     # --config given through a symlink: the write resolves the link -
     # the link STAYS a symlink and the bake lands on its TARGET

@@ -416,7 +416,7 @@ reallms-gateway --config config.toml
   (fail-safe, logged).
 - Start it before pointing OpenCode at it; stop with Ctrl-C (uvicorn's
   graceful shutdown; the app lifespan stops the probe scheduler and removes
-  the SIGHUP handler).
+  the SIGHUP handler where one was registered).
 - CI: a GitHub Actions workflow runs `pytest` + `jscpd` as a gate on push.
 
 ### Endpoints
