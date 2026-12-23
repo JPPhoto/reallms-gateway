@@ -915,6 +915,45 @@ async def test_top_up_isolates_a_candidate_whose_post_claim_step_fails():
     assert fetch.calls == ["http://d2.invalid:2"]  # d2 still probed
 
 
+async def test_top_up_candidate_failure_warning_names_the_destination_id(
+        caplog):
+    # The failure warning must name the candidate by its destination
+    # id, never the raw host:port topology value: the live candidate
+    # view deliberately renders no base_url, and this warning is the
+    # one site that could leak it into the operator log.
+    calls = [0]
+
+    def clock():
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("injected clock failure")
+        return 1000.0
+
+    reg = _topup_registry()
+    # d1 has attempt history, so its staleness check READS the clock:
+    # the injected failure lands between d1's in-flight claim and its
+    # task handoff - exactly the window this warning covers.
+    reg.set_health("http://d1.invalid:1", CandidateHealth(
+        last_attempt=900.0))
+    fetch = _GatedFetch()
+    sched = _scheduler(reg, fetch, stale=60.0, clock=clock)
+    caplog.set_level(logging.WARNING)
+    await sched.top_up(reg.select_candidates("qwen4-x", {}))
+    fetch.gate.set()
+    await _settle_top_ups(sched)
+    records = [r for r in caplog.records
+               if r.name == "reallms_gateway.gateway.probe"
+               and r.getMessage().startswith(
+                   "request top-up candidate failed")]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    # exact tail check: "d1" is a substring of "d1.invalid:1", so a
+    # loose containment check would pass even when the raw host leaks
+    assert message == "request top-up candidate failed: d1"
+    assert "d1.invalid:1" not in message
+    assert records[0].exc_info is not None  # traceback kept
+
+
 async def test_stop_cancels_inflight_top_up_tasks_no_leaks():
     # No-leak discipline extended to top-up tasks: stop()
     # cancels + awaits them, and the in-flight claim is released.

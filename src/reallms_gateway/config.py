@@ -38,6 +38,9 @@ Rules enforced here:
   defense switch (``host_check`` default true; ``false`` disables the
   unauthenticated-mode Host-header defense - for bridge deployments
   whose published Host can never match the socket's address), the
+  logging-verbosity knob (``log_level`` default ``INFO`` - one of
+  ``DEBUG``/``INFO``/``WARNING``/``ERROR``/``CRITICAL``, matched
+  case-insensitively and normalized to uppercase), the
   ``model_groups`` sub-table (presented name -> pattern), the
   ``destinations`` sub-table
   (``[gateway.destinations.<id>]``: fixed origin ``base_url`` REQUIRED;
@@ -71,6 +74,7 @@ from reallms_gateway.gateway.registry import (
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _MIB = 1024 * 1024
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +105,9 @@ _GATEWAY_DEFAULTS = {
     # Host check armed; False turns it off (bridge deployments where
     # the published Host can never match the socket's address).
     "host_check": True,
+    # Logging verbosity: one of DEBUG, INFO, WARNING, ERROR,
+    # CRITICAL (matched case-insensitively, normalized to uppercase).
+    "log_level": "INFO",
 }
 _GATEWAY_OPTIONS = frozenset(_GATEWAY_DEFAULTS) | {
     "model_groups", "destinations", "upstream",
@@ -149,6 +156,9 @@ class Config:
     # mode Host check (bridge deployments where the published Host can
     # never match the socket's address).
     gateway_host_check: bool = True
+    # Logging verbosity (normalized to uppercase: DEBUG, INFO,
+    # WARNING, ERROR, CRITICAL).
+    gateway_log_level: str = "INFO"
     gateway_upstream_api_key: str | None = field(repr=False, default=None)
     gateway_model_keys: dict[str, str] = field(repr=False,
                                                default_factory=dict)
@@ -442,6 +452,16 @@ def load_config(path: str | Path) -> Config:
     if not isinstance(host_check, bool):
         raise ConfigError(
             "[gateway].host_check: must be a boolean")
+    # Logging verbosity: matched case-insensitively, normalized to
+    # uppercase; the refusal names the option and the allowed values.
+    raw_log_level = _string(
+        gateway, "log_level", "[gateway]", required=False,
+        default=_GATEWAY_DEFAULTS["log_level"])
+    gateway_log_level = raw_log_level.upper()
+    if gateway_log_level not in _LOG_LEVELS:
+        raise ConfigError(
+            "[gateway].log_level: must be one of "
+            f"{', '.join(_LOG_LEVELS)}, got {raw_log_level!r}")
     # Credential surface: optional GLOBAL key + optional
     # PER-MODEL overrides, keyed by presented model name. Files must
     # exist (fail fast); secrets follow the existing discipline: read
@@ -534,6 +554,7 @@ def load_config(path: str | Path) -> Config:
         gateway_selection_policy_overrides=(
             gateway_selection_policy_overrides),
         gateway_host_check=host_check,
+        gateway_log_level=gateway_log_level,
         gateway_upstream_api_key=gateway_upstream_api_key,
         gateway_model_keys=gateway_model_keys,
     )

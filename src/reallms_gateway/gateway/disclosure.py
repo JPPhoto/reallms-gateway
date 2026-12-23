@@ -20,6 +20,9 @@ DEGRADATION_POLICIES = ("hide", "error")
 EVENT_KINDS = ("state_transition", "registered", "removed",
                "model_set_change")
 _HEALTH_UNKNOWN = "unknown (not yet probed)"
+HEALTH_STATES = ("alive", "dead", "unknown")
+_HEALTH_LABELS = {"alive": "alive", "dead": "dead",
+                  "unknown": _HEALTH_UNKNOWN}
 
 
 @dataclass(frozen=True)
@@ -30,11 +33,16 @@ class CandidateSummary:
     candidate, declared or merged in, is a destination);
     ``provenance`` says where it came from (uniformly "declared");
     ``priority`` is the declared selection precedence (None =
-    declaration order)."""
+    declaration order); ``health`` is the candidate's CURRENT probe
+    state - one of :data:`HEALTH_STATES` ("unknown" = no probe
+    evidence). The startup summary states the POLICY and renders
+    every candidate as never probed regardless; the refreshed
+    candidate view renders ``health``."""
 
     source: str
     provenance: str
     priority: int | None
+    health: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -75,6 +83,25 @@ def _seconds(value: float | None) -> str:
     return "not configured" if value is None else f"{value}s"
 
 
+def _candidate_line(index: int, candidate: CandidateSummary,
+                    health_label: str) -> str:
+    """One numbered candidate line - shared by the startup and
+    refreshed views so both render the same shape."""
+    priority = ("none" if candidate.priority is None
+                else str(candidate.priority))
+    return (f"    {index}. {candidate.source} "
+            f"| provenance={candidate.provenance} "
+            f"| priority={priority} "
+            f"| health: {health_label}")
+
+
+def _health_label(state: str) -> str:
+    if state not in HEALTH_STATES:
+        # fixed menu only - the rejected value is NEVER echoed back
+        raise ValueError(f"health must be one of {HEALTH_STATES}")
+    return _HEALTH_LABELS[state]
+
+
 def render_startup_policy(inputs: DisclosureInputs) -> str:
     """The startup summary: deterministic, no timestamps inside.
 
@@ -102,13 +129,8 @@ def render_startup_policy(inputs: DisclosureInputs) -> str:
             continue
         lines.append(f"  {model}:")
         for index, candidate in enumerate(candidates, 1):
-            priority = ("none" if candidate.priority is None
-                        else str(candidate.priority))
             lines.append(
-                f"    {index}. {candidate.source} "
-                f"| provenance={candidate.provenance} "
-                f"| priority={priority} "
-                f"| health: {_HEALTH_UNKNOWN}")
+                _candidate_line(index, candidate, _HEALTH_UNKNOWN))
     lines.append(
         f"probe config: timeout={_seconds(inputs.probe_timeout_seconds)} "
         f"heartbeat={_seconds(inputs.heartbeat_interval_seconds)} "
@@ -137,6 +159,32 @@ def render_startup_policy(inputs: DisclosureInputs) -> str:
     if inputs.host_check is False:
         lines.append("host-header defense: DISABLED "
                      "(host_check = false)")
+    return "\n".join(lines)
+
+
+def render_candidate_view(candidates_by_model: Mapping[
+        str, tuple[CandidateSummary, ...]]) -> str:
+    """The refreshed candidate view: the same per-model grouping and
+    candidate line shape as the startup summary's candidate block,
+    but each candidate's health is its CURRENT probe state.
+
+    ``candidates_by_model`` maps each presented model (including
+    unmapped passthrough models presented under their own ID) to its
+    candidates in EFFECTIVE precedence order - the caller computes
+    that order; the renderer never re-orders. Each candidate's
+    ``health`` must be one of :data:`HEALTH_STATES`; anything else
+    (key material, URLs) is refused with ValueError."""
+    lines = ["gateway candidate health",
+             "candidates per presented model "
+             "(effective precedence order):"]
+    for model, candidates in candidates_by_model.items():
+        if not candidates:
+            lines.append(f"  {model}: (no candidates)")
+            continue
+        lines.append(f"  {model}:")
+        for index, candidate in enumerate(candidates, 1):
+            lines.append(_candidate_line(
+                index, candidate, _health_label(candidate.health)))
     return "\n".join(lines)
 
 

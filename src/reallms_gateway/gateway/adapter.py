@@ -198,7 +198,7 @@ async def send_chat(candidates: list[Candidate], body: dict, *,
                 # map).
                 await client.aclose()
             raise DestinationHTTPError(response)
-        logger.info("destination POST %s -> %d",
+        logger.debug("destination POST %s -> %d",
                     request.url.path, response.status_code)
         if not stream:
             await client.aclose()  # body fully read; safe to release
@@ -231,7 +231,7 @@ async def fetch_models(candidate: Candidate, *,
             candidate.request_url + "/models", headers=_headers(api_key))
     if not response.is_success:
         raise DestinationHTTPError(response)
-    logger.info("destination GET %s -> %d",
+    logger.debug("destination GET %s -> %d",
                 response.request.url.path, response.status_code)
     try:
         payload = response.json()

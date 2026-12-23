@@ -6,7 +6,8 @@ never a real backend.
 Covers: every startup-summary element (presented models,
 candidates in effective order with provenance, probe
 config, degradation policy, credential-surface
-structure, "unknown (not yet probed)" health); the serve-time
+structure, "unknown (not yet probed)" health); the refreshed
+candidate view with CURRENT health per candidate; the serve-time
 disclosure never mentions opencode inputs (the bake is a separate
 mode); determinism;
 availability lines for each event kind; no secret material in any
@@ -177,6 +178,79 @@ def test_host_check_true_or_none_renders_no_line():
         out = render_startup_policy(_inputs(host_check=value))
         assert "host-header" not in out
     assert render_startup_policy(_inputs(host_check=True)) == baseline
+
+
+# -- refreshed candidate view -------------------------------------------------
+
+
+def _view():
+    """Fake presented-model -> candidates mapping carrying current
+    health states (the default health = never probed)."""
+    return {
+        "qwen4": (
+            CandidateSummary(source="llama-main", provenance="declared",
+                             priority=0, health="alive"),
+            CandidateSummary(source="merge-b", provenance="declared",
+                             priority=None, health="dead"),
+        ),
+        "llama": (
+            CandidateSummary(source="llama-side", provenance="declared",
+                             priority=None),
+        ),
+    }
+
+
+def test_candidate_view_shows_current_health():
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    out = render_candidate_view(_view())
+    assert "health: alive" in out
+    assert "health: dead" in out
+    # default health = never probed, rendered like the startup view
+    assert "health: unknown (not yet probed)" in out
+
+
+def test_candidate_view_line_shape_matches_startup_block():
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    out = render_candidate_view(_view())
+    assert ("    1. llama-main | provenance=declared | priority=0 "
+            "| health: alive") in out
+    assert ("    2. merge-b | provenance=declared | priority=none "
+            "| health: dead") in out
+
+
+def test_candidate_view_groups_by_presented_model_in_caller_order():
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    out = render_candidate_view(_view())
+    lines = out.splitlines()
+    assert lines.index("  qwen4:") < lines.index("  llama:")
+    # candidates sit under their model, effective order preserved
+    qwen_idx = lines.index("  qwen4:")
+    assert lines[qwen_idx + 1].startswith("    1. llama-main")
+    assert lines[qwen_idx + 2].startswith("    2. merge-b")
+
+
+def test_candidate_view_empty_candidates_render_placeholder():
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    out = render_candidate_view({"qwen4": ()})
+    assert "  qwen4: (no candidates)" in out
+
+
+def test_candidate_view_rejects_non_state_health():
+    # Input handling matches the module's menu validation: key material
+    # (or anything else) in the health field is refused, never rendered.
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    bad = {"qwen4": (CandidateSummary(source="llama-main",
+                                      provenance="declared", priority=0,
+                                      health=SECRET),)}
+    with pytest.raises(ValueError):
+        render_candidate_view(bad)
+
+
+def test_candidate_view_never_contains_secret_material():
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    out = render_candidate_view(_view())
+    assert SECRET not in out
+    assert "sk-live" not in out
 
 
 # -- availability lines -------------------------------------------------------

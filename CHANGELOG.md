@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.1.0] - 2026-12-23
+
+### Added
+
+- `[gateway].log_level` knob (default `INFO`): logging verbosity for the
+  root and uvicorn loggers, matched case-insensitively and normalized to
+  uppercase. Applied at serve time and re-applied on a committed SIGHUP
+  reload (an aborted reload leaves the level untouched). The gateway also
+  logs the per-model candidate table with current registry health whenever
+  a probe emits an availability change; the table also logs on every
+  committed reload - the complete candidate map once, health as of the
+  swap.
+
+### Changed
+
+- The per-request destination request/response log lines moved from INFO
+  to DEBUG, so default output is quieter.
+- The uvicorn access log and the httpx request traces now emit only at the
+  DEBUG knob, so a default (`INFO`) deployment no longer prints per-request
+  access lines (previously the access log printed at INFO).
+- Docker deployment: `config.toml` and the key files it references now live
+  in a `config/` directory and are mounted as a directory. A single-file
+  mount pins the host file's inode, so host edits and the SIGHUP reloads
+  that read them were invisible to a running container; the directory
+  mount resolves files by name at access time. Migration step: README
+  "Build and run".
+
 ## [1.0.2] - 2026-12-22
 
 ### Added

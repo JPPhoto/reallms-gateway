@@ -271,7 +271,7 @@ class ProbeScheduler:
                     # request.
                     self._end(base_url)
                     logger.warning("request top-up candidate failed: %s",
-                                   base_url, exc_info=True)
+                                   candidate.source, exc_info=True)
         except Exception:
             # advisory machinery must never escalate into the request
             logger.warning("request top-up scheduling failed",

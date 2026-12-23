@@ -60,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import signal
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -86,7 +87,8 @@ from reallms_gateway.gateway.registry import (
     DestinationRegistry,
     is_demoted,
 )
-from reallms_gateway.gateway.state import AppState, GatewayState
+from reallms_gateway.gateway.state import (
+    AppState, GatewayState, per_request_log_level)
 
 # Logging discipline: method/path/status only - never keys, prompts, or
 # response bodies. Destination traffic is logged by the adapter; the
@@ -575,6 +577,16 @@ def create_gateway_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # Serve time: uvicorn.run's configure_logging ran BEFORE this
+        # lifespan and re-pointed uvicorn.access at the RAW knob.
+        # Re-apply the per-request gate: the access log emits ONLY at
+        # the DEBUG knob - the SAME rule the assembly's _apply_log_level
+        # applies (state.per_request_log_level, one source of truth).
+        # The httpx gate survived serve time (httpx is not a uvicorn
+        # logger); uvicorn.error/uvicorn/uvicorn.asgi keep the knob,
+        # untouched here.
+        logging.getLogger("uvicorn.access").setLevel(
+            per_request_log_level(state.log_level))
         # Probe tasks live on the serving event loop; the first round
         # runs immediately at startup and stop() cancels + awaits every
         # task (no leaks). Serving never waits for probes (advisory

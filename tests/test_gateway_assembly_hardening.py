@@ -125,7 +125,7 @@ def _run_gateway_main(monkeypatch, tmp_path, text):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(upstream_module, "create_gateway_app", spy)
-    monkeypatch.setattr("uvicorn.run", lambda app, *, host, port: None)
+    monkeypatch.setattr("uvicorn.run", lambda app, *, host, port, log_level: None)
     config_path = write_base_config(tmp_path, text)
     assert entry.main(["--config", str(config_path)]) == 0
     return recorded

@@ -32,6 +32,8 @@ sleep-based timing):
   the new scheduler after shutdown began (shutting_down flag).
 - The chained-reload wrapper retrieves + logs the task's exception
   (covers the post-swap disclosure/availability path).
+- log_level re-applied on a COMMITTED reload (root + uvicorn loggers
+  follow the new config); an aborted reload touches nothing.
 
 Fakes only - never a real backend.
 """
@@ -52,7 +54,9 @@ from reallms_gateway.gateway.upstream import create_gateway_app
 
 from gateway_stream_fakes import gated_stream_handler
 from test_gateway_mapping import MINIMAL, write_config as write_base_config
-from test_gateway_wiring import _chat, _client, _ok
+from test_gateway_wiring import (
+    _assert_info_knob_gate, _chat, _client,
+    _emit_info_records_and_check, _ok)
 
 GW_KEY = "gw-secret-one"
 GW2_KEY = "gw-secret-two"
@@ -579,6 +583,35 @@ async def test_reload_rediscloses_and_emits_topology_lines(
     # removals report before additions (deterministic order)
     assert lines.index("availability: d2 removed") < lines.index(
         "availability: d3 registered; view: qwen4 served by d3")
+    # exactly ONE candidate view per committed reload: the dump after
+    # the event loop (the reload sink suppresses the per-event view,
+    # so N topology events do NOT produce N identical dumps)
+    views = [m for m in lines if m.startswith("gateway candidate health")]
+    assert len(views) == 1
+
+
+async def test_reload_logs_complete_candidate_view_without_topology_change(
+        tmp_path, caplog):
+    # operator scenario: a reload with NO destination change - no
+    # registered/removed line fires - the COMPLETE candidate map is
+    # still logged once (the live topology is visible on every
+    # committed reload; health as of the swap: unknown until the new
+    # scheduler's first probe round)
+    config_path = write_base_config(tmp_path, V1)
+    state = _state_for(config_path)
+    v2_path = tmp_path / "config-v2.toml"
+    v2_path.write_text(V1)
+    caplog.set_level(logging.INFO)
+    assert await entry._reload_gateway(state, str(v2_path)) is True
+    lines = [record.getMessage() for record in caplog.records
+             if record.name == "reallms_gateway.__main__"]
+    # no availability line fired (no destination changed) ...
+    assert not [m for m in lines if m.startswith("availability:")]
+    # ... but the complete candidate map was logged exactly once
+    views = [m for m in lines if m.startswith("gateway candidate health")]
+    assert len(views) == 1
+    assert "d1 | provenance=declared" in views[0]
+    assert "health: unknown (not yet probed)" in views[0]
 
 
 # -- (g) the guard scope recomputes per request from the holder -----------------
@@ -849,3 +882,103 @@ async def test_chained_reload_task_logs_nothing_on_success(
     task = await _run_one_chained_reload(monkeypatch, state, config_path)
     await asyncio.wait_for(task, timeout=10.0)
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+# -- log_level re-applied on a COMMITTED reload ----------------------------------
+
+# uvicorn's logging surface: the dictConfig loggers plus the asgi
+# logger Config.configure_logging touches (verified against the
+# installed uvicorn 0.56.0).
+UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access",
+                   "uvicorn.asgi")
+
+
+def _saved_logger_levels(names) -> dict:
+    return {name: logging.getLogger(name).level for name in names}
+
+
+def _restore_logger_levels(saved: dict) -> None:
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
+
+
+async def test_reload_reapplies_log_level(tmp_path):
+    # the knob follows the config through a committed reload: the root
+    # logger AND uvicorn's loggers (and httpx) take the NEW config's
+    # level at the commit point
+    root = logging.getLogger()
+    previous_root = root.level
+    previous_uvicorn = _saved_logger_levels(UVICORN_LOGGERS + ("httpx",))
+    root.setLevel(logging.INFO)
+    try:
+        config_path = write_base_config(tmp_path, V1)
+        state = _state_for(config_path)
+        v2_text = MINIMAL + """
+log_level = "DEBUG"
+
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+models = ["Qwen4-A"]
+"""
+        v2_path = tmp_path / "config-v2.toml"
+        v2_path.write_text(v2_text)
+        assert await entry._reload_gateway(state, str(v2_path)) is True
+        assert root.level == logging.DEBUG
+        for name in UVICORN_LOGGERS:
+            assert logging.getLogger(name).level == logging.DEBUG
+        # the per-request family follows the DEBUG knob (gate open)
+        assert logging.getLogger("httpx").level == logging.DEBUG
+    finally:
+        root.setLevel(previous_root)
+        _restore_logger_levels(previous_uvicorn)
+
+
+async def test_aborted_reload_keeps_log_level(tmp_path):
+    # fail-safe: an aborted reload (ConfigError before the commit)
+    # never touches the effective level - root, uvicorn loggers AND
+    # httpx keep their saved levels
+    root = logging.getLogger()
+    previous_root = root.level
+    previous_uvicorn = _saved_logger_levels(UVICORN_LOGGERS + ("httpx",))
+    root.setLevel(logging.INFO)
+    try:
+        config_path = write_base_config(tmp_path, V1)
+        state = _state_for(config_path)
+        bad_path = tmp_path / "config-bad.toml"
+        bad_path.write_text(MINIMAL + '\nlog_level = "BOGUS"\n')
+        assert await entry._reload_gateway(state, str(bad_path)) is False
+        assert root.level == logging.INFO
+        for name in UVICORN_LOGGERS:
+            assert logging.getLogger(name).level == previous_uvicorn[name]
+        assert logging.getLogger("httpx").level == \
+            previous_uvicorn["httpx"]
+    finally:
+        root.setLevel(previous_root)
+        _restore_logger_levels(previous_uvicorn)
+
+
+async def test_committed_reload_gates_per_request_families(tmp_path,
+                                                           caplog):
+    # the reload re-applies the per-request gate directly (no
+    # uvicorn.run in between): at the INFO knob the httpx traces and
+    # the uvicorn access log sit at WARNING (silent at INFO) while the
+    # gateway's own INFO logging passes
+    root = logging.getLogger()
+    previous_root = root.level
+    saved = _saved_logger_levels(UVICORN_LOGGERS + ("httpx",))
+    config_path = write_base_config(tmp_path, V1)
+    state = _state_for(config_path)
+    v2_path = tmp_path / "config-v2.toml"
+    v2_path.write_text(V1)
+    caplog.set_level(logging.INFO)
+    try:
+        assert await entry._reload_gateway(state, str(v2_path)) is True
+        assert root.level == logging.INFO
+        _assert_info_knob_gate()
+        _emit_info_records_and_check(caplog)
+    finally:
+        _restore_logger_levels(saved)
+        root.setLevel(previous_root)

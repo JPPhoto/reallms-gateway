@@ -1,22 +1,28 @@
 # reallms-gateway - single-service deployment.
 #
 # Config + key files are gitignored and NEVER baked into the image:
-# they are bind-mounted read-only from the repo root. Relative
-# api_key_file paths in config.toml resolve against the config file's
-# directory, so every key file the config references must be mounted
-# next to it - keep the volume list below in sync with config.toml.
+# they live in ./config/ on the host and are bind-mounted read-only AS
+# A DIRECTORY into /etc/reallms-gateway/. A directory mount resolves
+# files BY NAME at access time, so editing config/config.toml - even via
+# an editor that writes a new file and renames it over the old (which
+# changes the file's inode) - is visible to the RUNNING container, and a
+# SIGHUP reload picks it up. A single-file bind mount would pin the old
+# inode and keep serving stale config to every reload (the restart-only
+# workaround hides this). Relative api_key_file paths resolve against
+# the config file's directory, so every key file the config references
+# must live in ./config/ too.
 #
-# Live config reload after editing config.toml (no restart; a malformed
-# file keeps serving the old config - fail-safe by design):
+# Live config reload after editing config/config.toml (no restart; a
+# malformed file keeps serving the old config - fail-safe by design):
 #   docker compose kill -s HUP gateway
 #
 # Bake-and-exit is a ONE-SHOT that rewrites config.toml, so it runs
 # outside compose with a WRITABLE DIRECTORY mount: the atomic replace
 # (temp file + os.replace) cannot land on a single-file bind mount (the
-# rename fails with EBUSY), and the serve mount below is read-only
-# anyway. --config must be given explicitly (the default is CWD-relative):
+# rename fails with EBUSY), and the serve mount below is read-only anyway.
+# --config must be given explicitly (the default is CWD-relative):
 #   docker run --rm \
-#       -v "$PWD:/etc/reallms-gateway" \
+#       -v "$PWD/config:/etc/reallms-gateway" \
 #       -v /path/to/opencode.jsonc:/opencode.jsonc:ro \
 #       reallms-gateway:latest \
 #       --config /etc/reallms-gateway/config.toml \
@@ -29,6 +35,5 @@ services:
     ports:
       - "8090:8090"
     volumes:
-      - ./config.toml:/etc/reallms-gateway/config.toml:ro
-      - ./dest-api-key.txt:/etc/reallms-gateway/dest-api-key.txt:ro
+      - ./config:/etc/reallms-gateway:ro
     restart: unless-stopped

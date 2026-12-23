@@ -43,6 +43,12 @@ selection_policy = "precedence"
 # match can never hit - a bridge deployment on a firewall-protected
 # LAN sets this false. Keyed mode is unaffected.
 # host_check = true
+# Logging verbosity for the root and uvicorn loggers: one of DEBUG,
+# INFO, WARNING, ERROR, CRITICAL (case-insensitive). The per-request
+# families (the uvicorn access log, the httpx request traces) emit
+# ONLY at DEBUG and are silenced at INFO and above. Applied at serve
+# time and re-applied on a committed SIGHUP reload.
+# log_level = "INFO"
 
 # Per-presented-model strategy override: REPLACES the global default
 # for its presented name (a [gateway.model_groups] key or a

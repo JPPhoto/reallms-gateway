@@ -1,7 +1,8 @@
 # Build-context hygiene: the image build needs ONLY pyproject.toml +
-# src/ (the Dockerfile's COPYs). Everything below is excluded so the
-# context stays small (.venv especially) and secrets/config can never
-# reach a layer even if a COPY is broadened later.
+# README.md + src/ (the Dockerfile's COPYs). Everything below is
+# excluded so the context stays small (.venv especially) and
+# secrets/config can never reach a layer even if a COPY is broadened
+# later.
 .git
 .github
 .venv
@@ -11,6 +12,7 @@ __pycache__
 .coverage
 docs
 tests
+config
 config.toml
 *-api-key*.txt
 *.lock

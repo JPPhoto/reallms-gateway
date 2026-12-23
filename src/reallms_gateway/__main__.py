@@ -22,21 +22,17 @@ from dataclasses import replace
 from pathlib import Path
 
 
-def _disclosure_inputs(config, registry):
-    """Config + registry -> DisclosureInputs: names and structure
-    only - never key material (the renderer sanitizes by
-    construction).
-
-    ``candidates_by_model`` enumerates the presented models from the
-    registry's known model space (the same source as the presented
-    view), each with its candidates in EFFECTIVE selection order.
-    Every candidate is a destination - provenance reads "declared"
-    uniformly."""
-    from reallms_gateway.gateway.disclosure import (
-        CandidateSummary, DisclosureInputs)
+def _candidates_by_model(registry, groups, live_health=False):
+    """Enumerate the presented models from the registry's known model
+    space (the same source as the presented view), each with its
+    candidates in EFFECTIVE selection order. Every candidate is a
+    destination - provenance reads "declared" uniformly.
+    ``live_health`` False (the startup view): every candidate renders
+    as never probed; True (the refreshed view): each candidate's
+    CURRENT probe state from the registry."""
+    from reallms_gateway.gateway.disclosure import CandidateSummary
     from reallms_gateway.gateway.mapping import append_presented
 
-    groups = config.model_groups
     presented_order: list[str] = []
     for candidate in registry.candidates():
         append_presented(presented_order, candidate.models, groups)
@@ -48,11 +44,24 @@ def _disclosure_inputs(config, registry):
                 source=candidate.source,
                 # Uniform provenance - all candidates are destinations.
                 provenance="declared",
-                priority=candidate.destination.priority))
+                priority=candidate.destination.priority,
+                health=(registry.health(candidate.base_url).state
+                        if live_health else "unknown")))
         candidates_by_model[presented] = tuple(summaries)
+    return candidates_by_model
+
+
+def _disclosure_inputs(config, registry):
+    """Config + registry -> DisclosureInputs: names and structure
+    only - never key material (the renderer sanitizes by
+    construction). The candidate enumeration is the shared
+    :func:`_candidates_by_model` (startup view: never probed)."""
+    from reallms_gateway.gateway.disclosure import DisclosureInputs
+
+    groups = config.model_groups
     return DisclosureInputs(
         model_groups=groups,
-        candidates_by_model=candidates_by_model,
+        candidates_by_model=_candidates_by_model(registry, groups),
         probe_timeout_seconds=config.gateway_probe_timeout_seconds,
         heartbeat_interval_seconds=config.gateway_heartbeat_interval_seconds,
         stale_after_seconds=config.gateway_stale_after_seconds,
@@ -162,13 +171,18 @@ def _delta_moves_view(registry, groups, event) -> bool:
     return False
 
 
-def _availability_sink(registry, groups):
+def _availability_sink(registry, groups, *, views: bool = True):
     """Availability event sink factory: enriches each event with its
     presented-view consequence when the event carries none, keeps a
     carried capability delta ONLY when it moves the presented view
-    (anti-spam), then renders/logs at most one line. Sanitized by
-    construction: consequences and capability clauses carry model
-    names and numbers only."""
+    (anti-spam), then renders/logs the availability line and - only
+    when that line was warranted - the refreshed candidate view with
+    each candidate's CURRENT health. ``views=False`` skips the
+    candidate-view render: the event is still enriched and the
+    availability line still logs (the reload path dumps the map once
+    after its event loop instead). Sanitized by construction:
+    consequences and capability clauses carry model names and numbers
+    only."""
 
     def sink(event) -> None:
         if event.consequence is None:
@@ -178,21 +192,32 @@ def _availability_sink(registry, groups):
         if event.capability_delta is not None \
                 and not _delta_moves_view(registry, groups, event):
             event = replace(event, capability_delta=None)
-        _log_availability_event(event)
+        if _log_availability_event(event) and views:
+            # ACTUAL change logged: refresh the candidate view with
+            # each candidate's CURRENT health. The anti-spam gate IS
+            # the availability line: no line, no view.
+            from reallms_gateway.gateway.disclosure import \
+                render_candidate_view
+            logging.getLogger(__name__).info(
+                render_candidate_view(
+                    _candidates_by_model(registry, groups,
+                                         live_health=True)))
 
     return sink
 
 
-def _log_availability_event(event) -> None:
+def _log_availability_event(event) -> bool:
     """Availability event sink: render one availability line and log
     it when a line is warranted (None = no ACTUAL change -> silence,
-    anti-spam). Sanitized by construction: names only, never key
-    material."""
+    anti-spam). Returns True when a line was logged. Sanitized by
+    construction: names only, never key material."""
     from reallms_gateway.gateway.disclosure import \
         render_availability_change
     line = render_availability_change(event)
-    if line is not None:
-        logging.getLogger(__name__).info(line)
+    if line is None:
+        return False
+    logging.getLogger(__name__).info(line)
+    return True
 
 
 def _build_gateway_state(config):
@@ -291,11 +316,15 @@ async def _reload_gateway(state, config_path) -> bool:
     aborted reload never stops it - the fail-safe row keeps the old
     state FULLY serving, probing included); ONE assignment swaps
     ``state.current`` (atomic: no await between build-complete and
-    swap); the replacement scheduler starts only when the previous one
+    swap); the committed reload re-applies the new config's ``log_level``
+    to the whole logging surface (an aborted reload never touches it);
+    the replacement scheduler starts only when the previous one
     ran and shutdown has not begun; re-disclose (the SAME sanitized
     renderer behind a one-line reload prefix); availability lines for
     ADDED/REMOVED destinations through a sink bound to the NEW registry
-    + groups. In-flight requests keep their admission snapshots (they
+    + groups; the COMPLETE candidate map is logged exactly once after
+    the event loop (the live topology is visible on every committed
+    reload). In-flight requests keep their admission snapshots (they
     complete on the admitted state). Returns True when the swap
     happened, False on fail-safe retention."""
     from reallms_gateway.config import ConfigError
@@ -323,6 +352,11 @@ async def _reload_gateway(state, config_path) -> bool:
     # path never observes a half-swapped state; requests in flight
     # keep their admitted snapshots and complete on the old state.
     state.current = new_state
+    # The build COMMITTED: the new config's log level takes effect
+    # (an aborted reload returned above and never touched it).
+    _apply_log_level(config.gateway_log_level)
+    # keep the holder current for the serve-time gate consumers
+    state.log_level = config.gateway_log_level
     # The build COMMITTED - release the OLD scheduler now
     # (task-leak-free). An aborted reload never reaches here: the
     # fail-safe row keeps the old scheduler running (the old state
@@ -347,8 +381,16 @@ async def _reload_gateway(state, config_path) -> bool:
     # One line per ADDED/REMOVED declared destination through a sink
     # bound to the NEW registry + groups (the consequence enrichment
     # references the NEW state). Removals report before additions
-    # (deterministic order).
-    sink = _availability_sink(new_state.registry, new_state.groups)
+    # (deterministic order). The sink's per-event candidate view is
+    # suppressed here: the registry is final before the first event
+    # and the loop is synchronous, so every per-event dump would be
+    # the same snapshot. Instead the COMPLETE candidate map is logged
+    # exactly once after the loop - one dump per committed reload
+    # (health as of the swap: unknown until the new scheduler's first
+    # round).
+    from reallms_gateway.gateway.disclosure import render_candidate_view
+    sink = _availability_sink(new_state.registry, new_state.groups,
+                              views=False)
     old_ids = {dest.id for dest in old_state.registry.destinations}
     new_ids = {dest.id for dest in new_state.registry.destinations}
     for dest in old_state.registry.destinations:
@@ -359,6 +401,9 @@ async def _reload_gateway(state, config_path) -> bool:
         if dest.id not in old_ids:
             sink(AvailabilityEvent(target=dest.id, kind="registered",
                                    old_state=None, new_state="registered"))
+    logging.getLogger(__name__).info(
+        render_candidate_view(_candidates_by_model(
+            new_state.registry, new_state.groups, live_health=True)))
     return True
 
 
@@ -525,6 +570,33 @@ def _bake_config(config_path: str, opencode_paths: list[str]) -> int:
     return 0
 
 
+def _apply_log_level(level: str) -> None:
+    """Point the root logger AND uvicorn's loggers at the config
+    knob's level (normalized uppercase at config parse), with the
+    per-request families gated to the DEBUG knob: the httpx request
+    traces and the uvicorn access log emit ONLY at log_level=DEBUG -
+    at INFO and above they sit at WARNING (silent). Root and the
+    uvicorn lifecycle loggers (uvicorn, uvicorn.error, uvicorn.asgi -
+    its dictConfig loggers plus the asgi logger Config.configure_logging
+    touches) follow the knob verbatim. setLevel re-points the uvicorn
+    loggers even after uvicorn's dictConfig ran, so a committed reload
+    moves the whole surface. Serve time ALSO passes the knob to
+    uvicorn.run - whose configure_logging re-points uvicorn.error /
+    uvicorn.access / uvicorn.asgi at the raw knob AFTER this ran; the
+    app lifespan re-applies the access gate there, and the httpx gate
+    survives serve time (httpx is not a uvicorn logger)."""
+    logging.getLogger().setLevel(level)
+    # per-request families: the rule lives in ONE place
+    # (state.per_request_log_level) - both the assembly and the app
+    # lifespan call it, so serve-time and reload cannot diverge
+    from reallms_gateway.gateway.state import per_request_log_level
+    per_request = per_request_log_level(level)
+    logging.getLogger("httpx").setLevel(per_request)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.asgi"):
+        logging.getLogger(name).setLevel(level)
+    logging.getLogger("uvicorn.access").setLevel(per_request)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="reallms-gateway",
@@ -575,6 +647,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
 
+    # The config knob owns the effective verbosity from here on
+    # (default INFO keeps the startup verbosity).
+    _apply_log_level(config.gateway_log_level)
+
     # Gateway assembly + live reload: the state holder is built ONCE
     # (build-then-swap; the reload machinery below rebuilds it on
     # SIGHUP). Single ASGI worker: uvicorn.run with an app object never
@@ -582,7 +658,8 @@ def main(argv: list[str] | None = None) -> int:
     from reallms_gateway.gateway.state import AppState
     from reallms_gateway.gateway.upstream import create_gateway_app
 
-    state = AppState(current=snapshot)
+    state = AppState(current=snapshot,
+                     log_level=config.gateway_log_level)
     # SIGHUP schedules the serialized reload on the serving loop (the
     # app lifespan registers the handler; Linux target - no
     # Windows fallback machinery).
@@ -610,7 +687,8 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    uvicorn.run(app, host=config.host, port=config.port)
+    uvicorn.run(app, host=config.host, port=config.port,
+                log_level=config.gateway_log_level)
     return 0
 
 

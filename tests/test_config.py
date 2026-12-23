@@ -316,6 +316,60 @@ def test_host_check_default_logs_no_warning(tmp_path, caplog):
                 and "host_check" in r.getMessage()]
 
 
+def test_log_level_default_is_info(tmp_path):
+    # Default (absent) -> "INFO": existing configs keep loading and
+    # behavior is unchanged.
+    assert load_config(write(tmp_path)).gateway_log_level == "INFO"
+
+
+@pytest.mark.parametrize("level", ["DEBUG", "INFO", "WARNING", "ERROR",
+                                   "CRITICAL"])
+def test_log_level_valid_values_accepted(tmp_path, level):
+    text = MINIMAL + f'\nlog_level = "{level}"\n'
+    config = load_config(write(tmp_path, text))
+    assert config.gateway_log_level == level
+
+
+@pytest.mark.parametrize("level", ["debug", "info", "warning", "error",
+                                   "critical", "DeBuG"])
+def test_log_level_matched_case_insensitively_and_uppercased(tmp_path,
+                                                             level):
+    text = MINIMAL + f'\nlog_level = "{level}"\n'
+    config = load_config(write(tmp_path, text))
+    assert config.gateway_log_level == level.upper()
+
+
+@pytest.mark.parametrize("level", ["TRACE", "warn", "debugg", "INFORM",
+                                   ""])
+def test_log_level_invalid_string_rejected(tmp_path, level):
+    # Rejected by value validation (the key itself is recognized):
+    # the refusal names the option and its allowed values.
+    text = MINIMAL + f'\nlog_level = "{level}"\n'
+    with pytest.raises(ConfigError, match="must be"):
+        load_config(write(tmp_path, text))
+
+
+def test_log_level_invalid_string_message_lists_allowed_values(tmp_path):
+    # The refusal names the option and the allowed values.
+    text = MINIMAL + '\nlog_level = "TRACE"\n'
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(write(tmp_path, text))
+    message = str(excinfo.value)
+    assert "log_level" in message
+    for allowed in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        assert allowed in message
+
+
+@pytest.mark.parametrize("value", ["5", "true", "false", "1.5",
+                                   '["DEBUG"]'])
+def test_log_level_non_string_rejected(tmp_path, value):
+    # Strings only: numbers, booleans, and arrays are refused, the
+    # message names the option.
+    text = MINIMAL + f"\nlog_level = {value}\n"
+    with pytest.raises(ConfigError, match="must be"):
+        load_config(write(tmp_path, text))
+
+
 def test_full_example_config_loads(tmp_path):
     """The shipped example config must stay valid (all knobs parse)."""
     example = Path(__file__).resolve().parents[1] / "config.example.toml"

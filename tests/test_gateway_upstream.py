@@ -962,7 +962,7 @@ async def test_main_gateway_section_serves_gateway_face(monkeypatch,
 
     seen = {}
 
-    def fake_run(app, *, host, port):
+    def fake_run(app, *, host, port, log_level=None):
         seen["app"] = app
         seen["host"] = host
         seen["port"] = port

@@ -1,13 +1,16 @@
 # reallms-gateway runtime image.
 #
-# Build inputs are ONLY pyproject.toml + src/ - tests, docs, config and
-# key files never enter the image (narrow COPYs below, plus
-# .dockerignore as defense in depth). Dependencies resolve from the
-# pyproject ranges at build time; there is no lockfile in this repo.
+# Build inputs are ONLY pyproject.toml + README.md + src/ - hatchling
+# reads README.md for the package metadata, so the build fails without
+# it. Tests, config and key files never enter the image (narrow COPYs
+# below, plus .dockerignore as defense in depth). Dependencies resolve
+# from the pyproject ranges at build time; there is no lockfile in
+# this repo.
 FROM python:3.12-slim
 
 WORKDIR /app
 COPY pyproject.toml ./
+COPY README.md ./
 COPY src/ src/
 RUN pip install --no-cache-dir .
 

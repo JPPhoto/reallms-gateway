@@ -5,8 +5,11 @@ Covers (deterministic: injected fakes + event-driven waits, NO
 sleep-based timing):
 
 - Startup disclosure hook: Config -> DisclosureInputs mapping,
-  printed ONCE at startup, every disclosure element present, no
-  secrets;
+  printed ONCE at startup, every disclosure element present
+  (fragment pins + one full-output golden), no secrets;
+- Log-level knob: the config's log_level reaches the root logger
+  and uvicorn.run at serve time; the adapter's per-request
+  destination lines log at DEBUG, absent at INFO;
 - Probe wiring: config knobs reach ProbeScheduler, the scheduler
   starts on app startup (first round immediate) and stops cleanly on
   shutdown (no task leaks);
@@ -17,6 +20,11 @@ sleep-based timing):
   capability deltas ride on model-set events and render a
   "; capabilities:" clause ONLY when they move the presented view's
   fields (MIN-window context / ANY-truthy thinking across candidates);
+- Refreshed candidate view: the sink logs render_candidate_view
+  with each candidate's CURRENT registry health when - and only
+  when - an actual availability change is logged; passthrough
+  models appear under their own ID; the refusal message never
+  echoes a rejected health value;
 - Degradation policy: "hide" omits all-probed-down entries from
   /v1/models while chat still attempts them; "error" (operator
   opt-in) fail-fasts 503 on chat and keeps the listing entry; the
@@ -200,7 +208,7 @@ async def test_startup_disclosure_once_all_elements_no_secrets(monkeypatch,
     seen: dict = {}
     monkeypatch.setattr(
         "uvicorn.run",
-        lambda app, *, host, port: seen.update(app=app))
+        lambda app, *, host, port, log_level: seen.update(app=app))
     (tmp_path / "gw.key").write_text("gw-disclosure-secret\n")
     (tmp_path / "ov.key").write_text("ov-disclosure-secret\n")
     # Serve mode with NO opencode input: every destination is declared
@@ -268,6 +276,52 @@ qwen4 = "ov.key"
     assert "gateway startup policy" not in capsys.readouterr().out
 
 
+def test_startup_disclosure_full_output_golden(tmp_path):
+    # Golden pin: the COMPLETE startup summary for a fixed config,
+    # compared by exact equality - any unintended drift in ANY line
+    # (headers, candidate block, probe config, policy, credential
+    # surface) fails here. The fragment tests pin individual elements;
+    # this pins the whole shape.
+    from reallms_gateway import __main__ as entry
+    from reallms_gateway.gateway.disclosure import render_startup_policy
+
+    text = MINIMAL + """
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+priority = 0
+models = ["Qwen4-X"]
+
+[gateway.destinations.d2]
+base_url = "http://d2.invalid:2"
+models = ["Qwen4-Y"]
+"""
+    config_path = write_base_config(tmp_path, text)
+    snapshot, config = entry._assemble(config_path)
+    out = render_startup_policy(
+        entry._disclosure_inputs(config, snapshot.registry))
+    assert out == (
+        "gateway startup policy\n"
+        "presented model groups (declaration order):\n"
+        "  qwen4 = qwen4*\n"
+        "candidates per presented model "
+        "(effective precedence order):\n"
+        "  qwen4:\n"
+        "    1. d1 | provenance=declared | priority=0 | "
+        "health: unknown (not yet probed)\n"
+        "    2. d2 | provenance=declared | priority=none | "
+        "health: unknown (not yet probed)\n"
+        "probe config: timeout=5.0s heartbeat=300.0s "
+        "stale-after=60.0s\n"
+        "degradation policy: hide\n"
+        "selection policy: precedence | per-model overrides: none\n"
+        "credential surface: global key: absent | "
+        "per-model overrides: none"
+    )
+
+
 async def test_startup_disclosure_host_check_disabled_line(monkeypatch,
                                                            tmp_path, capsys):
     # Wiring pin: the config knob reaches the disclosure inputs - a
@@ -277,7 +331,7 @@ async def test_startup_disclosure_host_check_disabled_line(monkeypatch,
 
     monkeypatch.setattr(
         "uvicorn.run",
-        lambda app, *, host, port: None)
+        lambda app, *, host, port, log_level: None)
     text = MINIMAL + """
 host_check = false
 
@@ -311,7 +365,7 @@ def test_probe_knobs_from_config_reach_scheduler(monkeypatch, tmp_path):
     monkeypatch.setattr(probe_module, "ProbeScheduler", Spy)
     monkeypatch.setattr(
         "uvicorn.run",
-        lambda app, *, host, port: None)
+        lambda app, *, host, port, log_level: None)
     from reallms_gateway import __main__ as entry
     text = MINIMAL + """
 probe_timeout_seconds = 3.0
@@ -430,14 +484,21 @@ def _d1_registry(models: dict) -> DestinationRegistry:
     return registry
 
 
+def _availability_lines(caplog) -> list:
+    """The availability lines the sink logged. Refreshed candidate
+    view records are excluded here - dedicated tests pin those."""
+    return [record.getMessage() for record in caplog.records
+            if record.name == "reallms_gateway.__main__"
+            and record.getMessage().startswith("availability:")]
+
+
 def test_sink_state_transition_renders_view_consequence(caplog):
     registry = _d1_registry({"Qwen4-A": {"context": 8192}})
     sink = _availability_sink(registry, {"qwen4": "qwen4*"})
     caplog.set_level(logging.INFO)
     sink(AvailabilityEvent(target="d1", kind="state_transition",
                            old_state="unknown", new_state="alive"))
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = _availability_lines(caplog)
     assert lines == ["availability: d1 unknown -> alive; "
                      "view: qwen4 served by d1"]
     # sanitization discipline: the consequence carries NAMES
@@ -458,8 +519,7 @@ def test_sink_model_set_change_renders_consequence_when_view_changes(
     sink(AvailabilityEvent(
         target="d1", kind="model_set_change",
         old_state="Qwen4-A", new_state="Mini-X, Qwen4-A"))
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = _availability_lines(caplog)
     assert lines == [
         "availability: d1 model set Qwen4-A -> Mini-X, Qwen4-A; "
         "view: mini, qwen4 served by d1"]
@@ -477,8 +537,7 @@ def test_sink_model_set_change_no_view_clause_when_view_unchanged(
     sink(AvailabilityEvent(
         target="d1", kind="model_set_change",
         old_state="Qwen4-A", new_state="Qwen4-A, Qwen4-B"))
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = _availability_lines(caplog)
     assert lines == ["availability: d1 model set Qwen4-A -> "
                      "Qwen4-A, Qwen4-B"]
 
@@ -496,8 +555,7 @@ def test_sink_empty_consequence_renders_cleanly(caplog):
     # clean rendering (nothing to report)
     sink(AvailabilityEvent(target="ghost", kind="state_transition",
                            old_state="unknown", new_state="alive"))
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = _availability_lines(caplog)
     assert lines == ["availability: d1 unknown -> alive",
                      "availability: ghost unknown -> alive"]
 
@@ -518,12 +576,12 @@ def test_sink_no_change_event_stays_silent_with_context(caplog):
 
 def _emit_sink(caplog, registry, event) -> list:
     """Emit one event through the enriched sink (standard qwen4 group)
-    and return the lines the sink logged."""
+    and return the availability lines the sink logged (refreshed
+    candidate view records excluded - dedicated tests pin those)."""
     sink = _availability_sink(registry, {"qwen4": "qwen4*"})
     caplog.set_level(logging.INFO)
     sink(event)
-    return [record.getMessage() for record in caplog.records
-            if record.name == "reallms_gateway.__main__"]
+    return _availability_lines(caplog)
 
 
 async def test_capability_delta_moving_view_renders_clause(caplog):
@@ -541,8 +599,7 @@ async def test_capability_delta_moving_view_renders_clause(caplog):
         on_event=_availability_sink(registry, {"qwen4": "qwen4*"}))
     caplog.set_level(logging.INFO)
     await sched.probe_round()
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = _availability_lines(caplog)
     assert lines == [
         # state transition first: no capability clause (deltas ride on
         # model-set events only), no view clause (the set is now empty)
@@ -1001,3 +1058,274 @@ async def test_chat_succeeds_while_top_up_probe_fails():
                 break
             await asyncio.sleep(0)
         assert len(calls) == 4
+
+
+# -- log-level knob: root logger + uvicorn.run ----------------------------------
+
+
+def test_apply_log_level_points_root_logger():
+    from reallms_gateway.__main__ import _apply_log_level
+    root = logging.getLogger()
+    previous = root.level
+    try:
+        _apply_log_level("DEBUG")
+        assert root.level == logging.DEBUG
+        _apply_log_level("INFO")
+        assert root.level == logging.INFO
+    finally:
+        root.setLevel(previous)
+
+
+async def test_serve_applies_log_level_to_root_and_uvicorn(monkeypatch,
+                                                           tmp_path):
+    from reallms_gateway import __main__ as entry
+
+    recorded: dict = {}
+    root = logging.getLogger()
+    previous = root.level
+
+    def fake_run(app, *, host, port, log_level=None):
+        recorded["log_level"] = log_level
+
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    text = MINIMAL + '\nlog_level = "debug"\n'
+    config_path = write_base_config(tmp_path, text)
+    try:
+        assert entry.main(["--config", str(config_path)]) == 0
+        # uvicorn.run received the knob (normalized uppercase) ...
+        assert recorded["log_level"] == "DEBUG"
+        # ... and the root logger follows it
+        assert root.level == logging.DEBUG
+    finally:
+        root.setLevel(previous)
+
+
+# The full knob surface: root plus every named logger the knob moves.
+KNOB_LOGGERS = ("httpx", "uvicorn", "uvicorn.error", "uvicorn.access",
+                "uvicorn.asgi")
+
+
+def _saved_log_surface():
+    """Save root + the five named loggers (level restore for tests)."""
+    saved = {name: logging.getLogger(name).level
+             for name in KNOB_LOGGERS}
+    return saved, logging.getLogger().level
+
+
+def _restore_log_surface(saved, saved_root):
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
+    logging.getLogger().setLevel(saved_root)
+
+
+def _assert_info_knob_gate():
+    """The INFO-knob gate: the per-request families (httpx request
+    traces, uvicorn access log) sit at WARNING (silent at INFO); the
+    uvicorn lifecycle loggers follow the knob (INFO)."""
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("uvicorn.access").level == \
+        logging.WARNING
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.asgi"):
+        assert logging.getLogger(name).level == logging.INFO
+
+
+def _emit_info_records_and_check(caplog):
+    """Emit the per-request + gateway INFO records and check the
+    INFO-knob outcome: both per-request families silent, the
+    gateway's own line passes."""
+    logging.getLogger("httpx").info("HTTP Request: probe")
+    logging.getLogger("uvicorn.access").info("GET /v1/models")
+    logging.getLogger("reallms_gateway.__main__").info(
+        "availability: d1 registered")
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert "HTTP Request: probe" not in messages
+    assert "GET /v1/models" not in messages
+    assert "availability: d1 registered" in messages
+
+
+def test_apply_log_level_gates_per_request_families():
+    # the knob moves the whole surface, with the per-request families
+    # (httpx request traces, uvicorn access log) gated to the DEBUG
+    # knob: at INFO and above they sit at WARNING (silent at INFO);
+    # root + the uvicorn lifecycle loggers follow the knob verbatim
+    from reallms_gateway.__main__ import _apply_log_level
+    saved, saved_root = _saved_log_surface()
+    try:
+        _apply_log_level("INFO")
+        assert logging.getLogger().level == logging.INFO
+        _assert_info_knob_gate()
+        _apply_log_level("DEBUG")
+        for name in KNOB_LOGGERS:
+            assert logging.getLogger(name).level == logging.DEBUG
+        assert logging.getLogger().level == logging.DEBUG
+        _apply_log_level("ERROR")
+        assert logging.getLogger().level == logging.ERROR
+        assert logging.getLogger("httpx").level == logging.ERROR
+        assert logging.getLogger("uvicorn.access").level == \
+            logging.ERROR
+    finally:
+        _restore_log_surface(saved, saved_root)
+
+
+def _log_knob_state(log_level: str):
+    """AppState (seeded registry, no scheduler) for the lifespan
+    gating tests: the box carries the STARTED knob level."""
+    from reallms_gateway.gateway.state import AppState, GatewayState
+    registry = DestinationRegistry([Destination(id="d1", base_url=DEST)])
+    registry.update_models(DEST, {"qwen4": {}})
+    return AppState(
+        current=GatewayState(
+            registry=registry,
+            groups={"qwen4": "qwen4*"},
+            degradation_policy="hide",
+            global_api_key=None,
+            model_keys={},
+            selection_policy=None,
+            selection_policy_overrides={}),
+        log_level=log_level)
+
+
+async def test_serve_time_info_gates_per_request_families(tmp_path,
+                                                          caplog):
+    # operator requirement: at the INFO knob the per-request families
+    # (httpx request traces, uvicorn access log) are SILENT while the
+    # gateway's own INFO logging passes. Serve time: uvicorn's
+    # configure_logging re-points uvicorn.access at the RAW knob
+    # BEFORE the lifespan runs - the lifespan re-applies the gate.
+    from reallms_gateway import __main__ as entry
+    saved, saved_root = _saved_log_surface()
+    caplog.set_level(logging.INFO)
+    try:
+        # main() applied the knob before uvicorn.run ...
+        entry._apply_log_level("INFO")
+        # ... uvicorn's configure_logging STOMPED the access gate back
+        # to the raw knob
+        logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+        app = create_gateway_app(state=_log_knob_state("INFO"),
+                                 transport=httpx.MockTransport(_ok))
+        async with app.router.lifespan_context(app):
+            # the lifespan re-applied the access gate: per-request
+            # families at WARNING, lifecycle loggers follow the knob
+            _assert_info_knob_gate()
+            # both per-request families silent, the gateway's own
+            # INFO line passes
+            _emit_info_records_and_check(caplog)
+    finally:
+        _restore_log_surface(saved, saved_root)
+
+
+async def test_serve_time_debug_opens_the_per_request_gate(tmp_path,
+                                                           caplog):
+    # at the DEBUG knob BOTH per-request families pass - a stale
+    # foreign level on uvicorn.access proves the lifespan re-applied
+    # the gate (the only way an INFO record gets through after a
+    # WARNING stomp is the gate resetting it to DEBUG)
+    from reallms_gateway import __main__ as entry
+    saved, saved_root = _saved_log_surface()
+    caplog.set_level(logging.DEBUG)
+    try:
+        entry._apply_log_level("DEBUG")
+        logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+        app = create_gateway_app(state=_log_knob_state("DEBUG"),
+                                 transport=httpx.MockTransport(_ok))
+        async with app.router.lifespan_context(app):
+            logging.getLogger("httpx").info("HTTP Request: probe")
+            logging.getLogger("uvicorn.access").info("GET /v1/models")
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert "HTTP Request: probe" in messages
+        assert "GET /v1/models" in messages
+    finally:
+        _restore_log_surface(saved, saved_root)
+
+
+# -- per-request destination lines: DEBUG, not INFO ----------------------------
+
+
+async def test_destination_request_lines_are_debug_not_info(caplog):
+    registry = DestinationRegistry([Destination(id="d1", base_url=DEST)])
+    registry.update_models(DEST, {"qwen4": {}})
+    app = create_gateway_app(registry, {"qwen4": "qwen4*"},
+                             transport=httpx.MockTransport(_ok))
+    # INFO: the per-request line is ABSENT (noise dropped)
+    caplog.set_level(logging.INFO)
+    async with _client(app) as client:
+        r = await client.post("/v1/chat/completions", json=_chat())
+    assert r.status_code == 200
+    assert not [rec for rec in caplog.records
+                if "destination POST" in rec.getMessage()]
+    # DEBUG: the line is PRESENT, at DEBUG level
+    caplog.set_level(logging.DEBUG)
+    async with _client(app) as client:
+        await client.post("/v1/chat/completions", json=_chat())
+    posts = [rec for rec in caplog.records
+             if "destination POST" in rec.getMessage()]
+    assert [rec.levelno for rec in posts] == [logging.DEBUG]
+
+
+async def test_destination_models_line_is_debug(caplog):
+    from reallms_gateway.gateway.adapter import fetch_models
+    registry = DestinationRegistry([Destination(id="d1", base_url=DEST)])
+    candidate = registry.candidates()[0]
+
+    def handler(request):
+        return httpx.Response(200, json={"data": [{"id": "m"}]})
+
+    caplog.set_level(logging.INFO)
+    await fetch_models(candidate, transport=httpx.MockTransport(handler))
+    assert not [rec for rec in caplog.records
+                if "destination GET" in rec.getMessage()]
+    caplog.set_level(logging.DEBUG)
+    await fetch_models(candidate, transport=httpx.MockTransport(handler))
+    gets = [rec for rec in caplog.records
+            if "destination GET" in rec.getMessage()]
+    assert [rec.levelno for rec in gets] == [logging.DEBUG]
+
+
+# -- refreshed candidate view: live health after an ACTUAL change ---------------
+
+
+def _emit_view(caplog, registry) -> list:
+    """Emit one ACTUAL state transition through the standard sink and
+    return the refreshed candidate view records logged with it."""
+    sink = _availability_sink(registry, {"qwen4": "qwen4*"})
+    caplog.set_level(logging.INFO)
+    sink(AvailabilityEvent(target="d1", kind="state_transition",
+                           old_state="unknown", new_state="alive"))
+    return [record.getMessage() for record in caplog.records
+            if "gateway candidate health" in record.getMessage()]
+
+
+def test_sink_logs_candidate_view_with_live_health(caplog):
+    registry = _d1_registry({"Qwen4-A": {}})
+    registry.set_health("http://d1.invalid:1",
+                        CandidateHealth(state=HEALTH_DEAD, last_seen=1.0))
+    views = _emit_view(caplog, registry)
+    assert len(views) == 1
+    # CURRENT health from the registry, not the never-probed default
+    assert ("    1. d1 | provenance=declared | priority=none "
+            "| health: dead") in views[0]
+    # sanitization: names and numbers only - never URLs/key material
+    assert "://" not in views[0]
+
+
+def test_sink_candidate_view_lists_passthrough_ids(caplog):
+    # unmapped model IDs pass through under their own ID in the view
+    registry = _d1_registry({"Qwen4-A": {}, "other-model": {}})
+    views = _emit_view(caplog, registry)
+    assert len(views) == 1
+    assert "  qwen4:" in views[0]
+    assert "  other-model:" in views[0]
+
+
+def test_candidate_view_rejection_never_echoes_the_value():
+    # the refusal message carries the allowed menu only - a rejected
+    # health value (which a future wiring could source externally) is
+    # never echoed back through the exception message
+    from reallms_gateway.gateway.disclosure import (
+        CandidateSummary, render_candidate_view)
+    canary = "REFUSAL-ECHO-CANARY"
+    with pytest.raises(ValueError) as excinfo:
+        render_candidate_view({"qwen4": (CandidateSummary(
+            source="d1", provenance="declared", priority=None,
+            health=canary),)})
+    assert canary not in str(excinfo.value)

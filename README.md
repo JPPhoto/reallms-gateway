@@ -185,6 +185,7 @@ Every knob, per `src/reallms_gateway/config.py` (authoritative):
 | `gateway.destinations.<id>.models` | none | Seed list of known model IDs (a list of non-empty strings). The presented view and routing work at t=0 from the seed; a successful probe REPLACES the set (probing stays authoritative), a failed probe leaves the seed. The bake writes this key; capability hints (context window, thinking) are NOT persisted by the bake, and a successful probe re-discovers model IDs only - hints never re-enter at runtime. |
 | `gateway.destinations.<id>.api_key_file` | none | Key file for THIS destination (must exist; first nonblank line). Sent to the destination only - never forwarded to other destinations or to clients, never logged. |
 | `gateway.host_check` | `true` | The unauthenticated-mode Host-header defense: a foreign Host (not a loopback literal, not the connected address) gets a 403 (DNS-rebinding guard). Docker bridge port publishing hides the host address from the container socket, so the connected-address match can never hit - a bridge deployment on a firewall-protected LAN sets `false`. Keyed mode is unaffected (bearer auth stays the defense). |
+| `gateway.log_level` | `INFO` | Logging verbosity for the root and uvicorn loggers: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`, matched case-insensitively and normalized to uppercase. The per-request families (the uvicorn access log, the httpx request traces) emit ONLY at `DEBUG` and are silenced at `INFO` and above. Applied at serve time and re-applied on a committed SIGHUP reload; an aborted reload leaves the level untouched. |
 | `gateway.upstream.api_key_file` | none | Global upstream (client-facing) key file. OPTIONAL for every bind; an exposed bind logs a startup WARNING regardless of the key (the key is the mitigation, not a condition). |
 | `gateway.upstream.model_keys.<presented>` | none | Per-model override key file, keyed by presented model name. An override REPLACES the global key for its model (the global key is not valid for that model). The `/v1/models` listing is gated by the global key only; overrides gate chat. |
 
@@ -461,12 +462,22 @@ depend on list order.
 ## Docker deployment
 
 `Dockerfile` + `docker-compose.yml` run the gateway as one service. The
-image builds from `pyproject.toml` and `src/` only: tests, docs, config, and
-key files never enter a build layer (`.dockerignore` keeps them out of the
-context even if a COPY is broadened later). The runtime user is non-root
-(uid 1000).
+image builds from `pyproject.toml`, `README.md`, and `src/` only (hatchling
+needs `README.md` for the package metadata): tests, config, and key files
+never enter a build layer (`.dockerignore` keeps them out of the context
+even if a COPY is broadened later). The runtime user is non-root (uid 1000).
 
 ### Build and run
+
+Put the config in place first. `config.toml` and every key file it references
+(both gitignored) live in a `config/` directory that the compose file mounts:
+
+```bash
+mkdir -p config
+mv config.toml dest-api-key.txt config/   # + any other key file the config references
+```
+
+Then build and run:
 
 ```bash
 docker compose up -d --build
@@ -478,12 +489,16 @@ then `docker run` with the mounts described below.
 
 ### What the compose file assumes
 
-- **Config and keys are mounted, never baked in.** `config.toml` and every
-  key file it references are bind-mounted read-only from the repo root.
-  Relative `api_key_file` paths resolve against the config file's directory,
-  which is `/etc/reallms-gateway/` in the container, so every key file the
-  config references must be mounted next to the config mount. Keep the
-  compose volume list in sync with `config.toml`.
+- **Config and keys are mounted, never baked in.** They live in a `config/`
+  directory on the host, bind-mounted read-only AS A DIRECTORY into
+  `/etc/reallms-gateway/`. A directory mount resolves files by name at
+  access time, so editing `config/config.toml` - even via an editor that
+  replaces the file's inode - is visible to the running container, and a
+  SIGHUP reload picks it up. (A single-file bind mount would pin the old
+  inode and keep serving stale config to reloads; only a container restart
+  would see the edit.) Relative `api_key_file` paths resolve against the
+  config file's directory, so every key file the config references must
+  live in `config/` too.
 - **The container's bind address must be `0.0.0.0`.** A `127.0.0.1` bind
   inside the container is not reachable through the published port. The
   exposed-bind startup WARNING is expected in this setup; an upstream key
@@ -497,7 +512,11 @@ then `docker run` with the mounts described below.
   and the check passes), or key the gateway (keyed mode skips the Host
   check entirely).
 - **Mounted files must be readable by uid 1000** (world-readable is fine),
-  or the non-root runtime user cannot read them.
+  or the non-root runtime user cannot read them. The bake runs as the
+  same uid 1000 and rewrites `config.toml` in place (temp file in the
+  same directory + rename), so the mounted `config/` directory must be
+  writable by uid 1000 for a bake to succeed; a read-only mount fails
+  the atomic replace. Serve needs readability only and is unaffected.
 - **Port 8090 in three places.** `EXPOSE`, the healthcheck URL, and the
   compose mapping assume the config's `port` is 8090
   (`config.example.toml`'s default is 8083). Change
@@ -520,7 +539,7 @@ leaves the Host check alone.
 
 ### Reload without restart
 
-Edit `config.toml` on the host, then:
+Edit `config/config.toml` on the host, then:
 
 ```bash
 docker compose kill -s HUP gateway
@@ -537,7 +556,7 @@ mount), and the serve mount is read-only, so it runs outside compose:
 
 ```bash
 docker run --rm \
-    -v "$PWD:/etc/reallms-gateway" \
+    -v "$PWD/config:/etc/reallms-gateway" \
     -v /path/to/opencode.jsonc:/opencode.jsonc:ro \
     reallms-gateway:latest \
     --config /etc/reallms-gateway/config.toml \

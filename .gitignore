@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 docs/handoffs/
 config.toml
+/config/
 *-api-key*.txt
 *.lock
 dist/

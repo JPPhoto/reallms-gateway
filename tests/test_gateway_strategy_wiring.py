@@ -335,7 +335,7 @@ async def test_startup_disclosure_shows_selection_policy(monkeypatch,
     seen: dict = {}
     monkeypatch.setattr(
         "uvicorn.run",
-        lambda app, *, host, port: seen.update(app=app))
+        lambda app, *, host, port, log_level: seen.update(app=app))
     text = MINIMAL + """
 selection_policy = "round-robin"
 
@@ -368,7 +368,7 @@ async def test_startup_disclosure_selection_policy_without_overrides(
 
     monkeypatch.setattr(
         "uvicorn.run",
-        lambda app, *, host, port: None)
+        lambda app, *, host, port, log_level: None)
     text = MINIMAL + """
 selection_policy = "largest-context"
 

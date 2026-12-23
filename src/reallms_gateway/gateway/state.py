@@ -17,13 +17,17 @@ it stops the scheduler: a reload whose local ``was_started`` is stale
 (resumed after shutdown began) skips starting the replacement - no
 probe tasks spawn post-shutdown. ``on_sighup`` is the signal handler
 the lifespan registers on the serving loop (None = no SIGHUP wiring).
+``log_level`` is the knob the app was started with: the lifespan
+re-applies the per-request logging gate at serve time.
 
-No I/O here: pure state shapes. The rebuild/swap machinery lives in
-the assembly (``reallms_gateway.__main__``).
+No I/O here: pure state shapes and the pure knob derivation on them
+(``per_request_log_level``). The rebuild/swap machinery lives in the
+assembly (``reallms_gateway.__main__``).
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Mapping
 
@@ -67,9 +71,27 @@ class AppState:
     the SIGHUP handler the app lifespan registers on the serving loop
     (None = no wiring). ``scheduler_started`` tracks whether the
     current probe scheduler is running (lifespan/reload coordination;
-    the reload preserves it across swaps)."""
+    the reload preserves it across swaps). ``log_level`` is the knob
+    the app was STARTED with: the lifespan re-applies the per-request
+    logging gate at serve time (after uvicorn's configure_logging
+    ran); a committed reload keeps it current."""
 
     current: GatewayState
     on_sighup: Callable[[], None] | None = None
     scheduler_started: bool = False
     shutting_down: bool = False
+    log_level: str = "INFO"
+
+
+def per_request_log_level(knob: str) -> int | str:
+    """The level the PER-REQUEST log families (the httpx request
+    traces, the uvicorn access log) follow: they emit ONLY at the
+    DEBUG knob. The knob itself at DEBUG; WARNING at INFO (INFO
+    per-request lines stay silent); the knob itself above INFO
+    (WARNING and above already silence them). The SINGLE source of
+    truth for that rule - the assembly's ``_apply_log_level`` and the
+    app lifespan both call this. Pure derivation: no logger is
+    touched; callers apply the returned level via ``setLevel``."""
+    return (logging.DEBUG if knob == "DEBUG"
+            else logging.WARNING if knob == "INFO"
+            else knob)
