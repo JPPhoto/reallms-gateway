@@ -131,8 +131,9 @@ Windows (Python 3.12) is supported: startup, model listing, and chat against a
 local synthetic backend, and restart-to-reload have been tested, and the test
 suite additionally runs on a Windows CI runner. Native macOS startup, model
 listing, chat against a local synthetic backend, and live SIGHUP reload have
-been tested on macOS 27.2 arm64 with Python 3.12.16. The Docker deployment
-assumes a Linux container (on Windows/macOS that is Docker Desktop's Linux VM).
+been tested on macOS 27.2 arm64 with Python 3.12.16, and the test suite
+additionally runs on a macOS CI runner. The Docker deployment assumes a Linux
+container (on Windows/macOS that is Docker Desktop's Linux VM).
 
 ## Installation
 
