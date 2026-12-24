@@ -1,0 +1,97 @@
+name: pr-form
+
+# Validates that a pull-request description fills the PR template.
+# pull_request_target is deliberate: this job only reads the PR body
+# and never checks out or runs PR code, and it keeps working for
+# first-time contributors without an approval gate.
+# Standing rule: NEVER check out the PR head in this workflow.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  pull-requests: write
+  # issues: write covers the comment and label APIs used below.
+  issues: write
+
+concurrency:
+  group: pr-form-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Base tree only: the template and checker script are trusted;
+      # the PR head is never checked out.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }}
+
+      - name: Fetch PR body
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr view "${{ github.event.pull_request.number }}" \
+            --repo "${{ github.repository }}" \
+            --json body --jq .body > /tmp/pr-body.md
+
+      - name: Check PR form
+        id: form
+        run: |
+          if out=$(python3 .github/scripts/check_pr_form.py \
+                --body /tmp/pr-body.md \
+                --template .github/PULL_REQUEST_TEMPLATE.md); then
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' "$out" > /tmp/findings.txt
+            echo "status=fail" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report findings
+        if: steps.form.outputs.status == 'fail'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+          MARKER='<!-- pr-form-check -->'
+          { echo "$MARKER"; echo; cat /tmp/findings.txt; } > /tmp/comment.md
+          # At most one bot comment per PR: update the existing one,
+          # or post a new one.
+          comment_id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" | head -n1)
+          jq -n --rawfile body /tmp/comment.md '{body: $body}' > /tmp/comment.json
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" \
+              --input /tmp/comment.json
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" \
+              --input /tmp/comment.json
+          fi
+          # Label create is idempotent-tolerant: an existing label makes
+          # it fail, which is fine.
+          gh label create form-incomplete --repo "$REPO" \
+            --color FBCA04 \
+            --description "PR description does not fill the template" || true
+          gh pr edit "$PR" --repo "$REPO" --add-label form-incomplete
+          echo "PR form incomplete:"
+          cat /tmp/findings.txt
+          exit 1
+
+      - name: Clear findings
+        if: steps.form.outputs.status == 'ok'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+          MARKER='<!-- pr-form-check -->'
+          # Tolerate the label being absent.
+          gh pr edit "$PR" --repo "$REPO" --remove-label form-incomplete || true
+          comment_id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" | head -n1)
+          if [ -n "$comment_id" ]; then
+            gh api -X DELETE "repos/$REPO/issues/comments/$comment_id"
+          fi

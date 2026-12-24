@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-24
+
+### Added
+
+- README platform-support note: native macOS validated - startup, model
+  listing, chat against a local synthetic backend, and live SIGHUP reload
+  tested on macOS 27.2 arm64 with Python 3.12.16.
+- `Operating System :: MacOS :: MacOS X` package classifier, matching
+  the documented platform support.
+- macOS CI coverage: the test workflow runs on a macOS runner alongside
+  Linux and Windows.
+- Optional pre-commit hooks for the newline and duplication gates
+  (`pre-commit install`, then `pre-commit run --all-files`).
+- Pull-request form check: a CI workflow validates pull-request bodies
+  against the repository template.
+
+### Fixed
+
+- A config file that is not valid UTF-8 now reports a clean
+  `configuration error:` message and exits 2, instead of a raw
+  traceback and exit 1.
+
 ## [1.1.1] - 2026-12-23
 
 ### Added

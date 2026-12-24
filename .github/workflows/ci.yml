@@ -9,11 +9,12 @@ jobs:
   test:
     # windows-latest: the startup path degrades gracefully without
     # SIGHUP; the platform-bound POSIX tests skip there.
+    # macos-latest: POSIX with SIGHUP; the suite runs natively.
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     defaults:
       run:
         shell: bash
