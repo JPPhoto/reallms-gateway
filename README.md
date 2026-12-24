@@ -129,8 +129,10 @@ If SIGHUP or signal-handler registration is unavailable, the gateway logs a
 warning and serves normally; restart it to apply configuration changes. Native
 Windows (Python 3.12) is supported: startup, model listing, and chat against a
 local synthetic backend, and restart-to-reload have been tested, and the test
-suite additionally runs on a Windows CI runner. The Docker deployment assumes
-a Linux container (on Windows/macOS that is Docker Desktop's Linux VM).
+suite additionally runs on a Windows CI runner. Native macOS startup, model
+listing, chat against a local synthetic backend, and live SIGHUP reload have
+been tested on macOS 27.2 arm64 with Python 3.12.16. The Docker deployment
+assumes a Linux container (on Windows/macOS that is Docker Desktop's Linux VM).
 
 ## Installation
 
