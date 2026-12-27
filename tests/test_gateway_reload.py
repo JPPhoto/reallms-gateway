@@ -44,25 +44,32 @@ import asyncio
 import logging
 import os
 import signal
+from typing import ClassVar
 
 import httpx
 import pytest
+from gateway_stream_fakes import gated_stream_handler
+from test_gateway_mapping import MINIMAL
+from test_gateway_mapping import write_config as write_base_config
+from test_gateway_wiring import (
+    _assert_info_knob_gate,
+    _chat,
+    _client,
+    _emit_info_records_and_check,
+    _ok,
+)
 
 from reallms_gateway import __main__ as entry
 from reallms_gateway.gateway.state import AppState
 from reallms_gateway.gateway.upstream import create_gateway_app
 
-from gateway_stream_fakes import gated_stream_handler
-from test_gateway_mapping import MINIMAL, write_config as write_base_config
-from test_gateway_wiring import (
-    _assert_info_knob_gate, _chat, _client,
-    _emit_info_records_and_check, _ok)
-
 GW_KEY = "gw-secret-one"
 GW2_KEY = "gw-secret-two"
 
 # v1: one destination d1 (seeded), group qwen4, NO credentials (unauthenticated)
-V1 = MINIMAL + """
+V1 = (
+    MINIMAL
+    + """
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
@@ -71,9 +78,12 @@ qwen4 = "qwen4*"
 base_url = "http://d1.invalid:1"
 models = ["Qwen4-A"]
 """
+)
 
 # v2: destination d2 (seeded; d1 removed), groups qwen4 + mini, GLOBAL key
-V2 = MINIMAL + """
+V2 = (
+    MINIMAL
+    + """
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
@@ -86,16 +96,22 @@ models = ["Qwen4-B", "Mini-X"]
 [gateway.upstream]
 api_key_file = "gw2.key"
 """
+)
 
 # signal-test v2: destination d2, no credentials (simplest observable swap)
-V2B = MINIMAL + """
+V2B = (
+    MINIMAL
+    + """
 
 [gateway.destinations.d2]
 base_url = "http://d2.invalid:2"
 """
+)
 
 # round-robin pair: d1 (priority 0, seeded) + d2 (priority 1, seeded), both serve qwen4
-RR = MINIMAL + """
+RR = (
+    MINIMAL
+    + """
 selection_policy = "round-robin"
 
 [gateway.model_groups]
@@ -111,9 +127,12 @@ base_url = "http://d2.invalid:2"
 priority = 1
 models = ["Qwen4-B"]
 """
+)
 
 # probe-knob variants: v1 (2.0/3600, d1) / v2 (4.0/3600, d2 + d3)
-PROBE_V1 = MINIMAL + """
+PROBE_V1 = (
+    MINIMAL
+    + """
 probe_timeout_seconds = 2.0
 heartbeat_interval_seconds = 3600.0
 
@@ -123,8 +142,11 @@ qwen4 = "qwen4*"
 [gateway.destinations.d1]
 base_url = "http://d1.invalid:1"
 """
+)
 
-PROBE_V2 = MINIMAL + """
+PROBE_V2 = (
+    MINIMAL
+    + """
 probe_timeout_seconds = 4.0
 heartbeat_interval_seconds = 3600.0
 
@@ -134,9 +156,12 @@ base_url = "http://d2.invalid:2"
 [gateway.destinations.d3]
 base_url = "http://d3.invalid:3"
 """
+)
 
 # topology variants: v1 declares d1 (seeded) + d2; v2 declares d1 + d3 (seeded)
-TOPO_V1 = MINIMAL + """
+TOPO_V1 = (
+    MINIMAL
+    + """
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
@@ -148,8 +173,11 @@ models = ["Qwen4-A"]
 [gateway.destinations.d2]
 base_url = "http://d2.invalid:2"
 """
+)
 
-TOPO_V2 = MINIMAL + """
+TOPO_V2 = (
+    MINIMAL
+    + """
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
@@ -161,9 +189,12 @@ base_url = "http://d1.invalid:1"
 base_url = "http://d3.invalid:3"
 models = ["Qwen4-B"]
 """
+)
 
 # keyed v1: d1 (seeded) + global key from gw.key
-KEY_V1 = MINIMAL + """
+KEY_V1 = (
+    MINIMAL
+    + """
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
@@ -175,9 +206,12 @@ models = ["Qwen4-A"]
 [gateway.upstream]
 api_key_file = "gw.key"
 """
+)
 
 # v2 referencing a key file that was NEVER written (fail-safe row)
-MISSING_KEY_V2 = MINIMAL + """
+MISSING_KEY_V2 = (
+    MINIMAL
+    + """
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
@@ -188,6 +222,7 @@ base_url = "http://d2.invalid:2"
 [gateway.upstream]
 api_key_file = "missing.key"
 """
+)
 
 
 def _state_for(config_path) -> AppState:
@@ -198,8 +233,11 @@ def _state_for(config_path) -> AppState:
 
 
 def _error_records(caplog, needle: str) -> list[str]:
-    return [record.getMessage() for record in caplog.records
-            if record.levelname == "ERROR" and needle in record.getMessage()]
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "ERROR" and needle in record.getMessage()
+    ]
 
 
 def _fail_safe_fixture(tmp_path):
@@ -208,8 +246,7 @@ def _fail_safe_fixture(tmp_path):
     Returns (config_path, state, app)."""
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     return config_path, state, app
 
 
@@ -240,7 +277,8 @@ def test_gateway_state_repr_excludes_secrets():
         global_api_key="STATE-GLOBAL-SECRET",
         model_keys={"qwen4": "STATE-OVERRIDE-SECRET"},
         selection_policy=None,
-        selection_policy_overrides={})
+        selection_policy_overrides={},
+    )
     blob = repr(state) + str(state)
     assert "STATE-GLOBAL-SECRET" not in blob
     assert "STATE-OVERRIDE-SECRET" not in blob
@@ -264,22 +302,20 @@ async def test_reload_new_requests_use_v2_inflight_completes_on_v1(tmp_path):
     state = _state_for(config_path)
 
     chunks = [
-        b'data: {"model": "Qwen4-A", "choices": [{"delta": '
-        b'{"content": "Hel"}}]}\n\n',
+        b'data: {"model": "Qwen4-A", "choices": [{"delta": {"content": "Hel"}}]}\n\n',
         b"data: [DONE]\n\n",
     ]
     started, gate = asyncio.Event(), asyncio.Event()
-    handler, contacted = gated_stream_handler(chunks, started, gate,
-                                              "Qwen4-B")
+    handler, contacted = gated_stream_handler(chunks, started, gate, "Qwen4-B")
 
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(handler))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(handler))
     async with _client(app) as client:
+
         async def collect() -> bytes:
             out = bytearray()
             async with client.stream(
-                    "POST", "/v1/chat/completions",
-                    json=_chat(stream=True)) as r:
+                "POST", "/v1/chat/completions", json=_chat(stream=True)
+            ) as r:
                 assert r.status_code == 200
                 async for chunk in r.aiter_bytes():
                     out.extend(chunk)
@@ -296,8 +332,7 @@ async def test_reload_new_requests_use_v2_inflight_completes_on_v1(tmp_path):
             (tmp_path / "gw2.key").write_text(GW2_KEY + "\n")
             v2_path = tmp_path / "config-v2.toml"
             v2_path.write_text(V2)
-            assert await entry._reload_gateway(
-                state, str(v2_path)) is True
+            assert await entry._reload_gateway(state, str(v2_path)) is True
             gate.set()
             raw = await asyncio.wait_for(task, timeout=10.0)
         finally:
@@ -310,14 +345,16 @@ async def test_reload_new_requests_use_v2_inflight_completes_on_v1(tmp_path):
     # NEW requests use v2: the v2 registry (d2 only) + v2 credentials
     async with _client(app) as client:
         r = await client.post(
-            "/v1/chat/completions", json=_chat(),
-            headers={"Authorization": f"Bearer {GW2_KEY}"})
+            "/v1/chat/completions",
+            json=_chat(),
+            headers={"Authorization": f"Bearer {GW2_KEY}"},
+        )
         assert r.status_code == 200
         assert contacted == ["d1.invalid", "d2.invalid"]
         # the v2 model GROUPS are visible (qwen4 + mini over d2)
         r = await client.get(
-            "/v1/models",
-            headers={"Authorization": f"Bearer {GW2_KEY}"})
+            "/v1/models", headers={"Authorization": f"Bearer {GW2_KEY}"}
+        )
         assert {m["id"] for m in r.json()["data"]} == {"qwen4", "mini"}
 
 
@@ -337,10 +374,8 @@ async def test_sighup_schedules_reload_task(monkeypatch, tmp_path, capsys):
         return result
 
     monkeypatch.setattr(entry, "_reload_gateway", spy)
-    state.on_sighup = entry._make_sighup_handler(
-        state, str(config_path))
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    state.on_sighup = entry._make_sighup_handler(state, str(config_path))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     # the operator edits the config IN PLACE before the signal
     config_path.write_text(V2B)
     async with app.router.lifespan_context(app):
@@ -351,14 +386,15 @@ async def test_sighup_schedules_reload_task(monkeypatch, tmp_path, capsys):
     assert "config reloaded" in out
     assert "gateway startup policy\n" in out
     # the reloaded state is serving: the v2 destination replaced v1's
-    assert [d.base_url
-            for d in state.current.registry.destinations] == [
-        "http://d2.invalid:2"]
+    assert [d.base_url for d in state.current.registry.destinations] == [
+        "http://d2.invalid:2"
+    ]
 
 
 @pytest.mark.parametrize("sighup_available", [False, True])
-async def test_lifespan_without_signal_support(monkeypatch, tmp_path, caplog,
-                                               sighup_available):
+async def test_lifespan_without_signal_support(
+    monkeypatch, tmp_path, caplog, sighup_available
+):
     """Windows and loops lacking signal handlers still start and stop normally."""
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
@@ -383,7 +419,9 @@ async def test_lifespan_without_signal_support(monkeypatch, tmp_path, caplog,
 
     # Stub the probe scheduler so no network or real simulator is involved.
     events = []
-    monkeypatch.setattr(state.current.scheduler, "start", lambda: events.append("start"))
+    monkeypatch.setattr(
+        state.current.scheduler, "start", lambda: events.append("start")
+    )
 
     async def stop():
         events.append("stop")
@@ -401,7 +439,8 @@ async def test_lifespan_without_signal_support(monkeypatch, tmp_path, caplog,
 
 
 async def test_lifespan_signal_registration_runtime_error_propagates(
-        monkeypatch, tmp_path):
+    monkeypatch, tmp_path
+):
     """A RuntimeError from add_signal_handler is a real misconfiguration
     (loop not running, not the main thread) and must surface; only
     NotImplementedError degrades gracefully. Pins the narrowness of the
@@ -422,8 +461,7 @@ async def test_lifespan_signal_registration_runtime_error_propagates(
 
     monkeypatch.setattr(loop, "add_signal_handler", add_handler)
     app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
-    with pytest.raises(RuntimeError,
-                       match="does not support signal handlers"):
+    with pytest.raises(RuntimeError, match="does not support signal handlers"):
         async with app.router.lifespan_context(app):
             pass
 
@@ -431,8 +469,7 @@ async def test_lifespan_signal_registration_runtime_error_propagates(
 # -- rapid SIGHUPs serialize: queue, one reload task at a time (pinned) --------
 
 
-async def test_rapid_sighups_serialize_one_reload_at_a_time(monkeypatch,
-                                                            tmp_path):
+async def test_rapid_sighups_serialize_one_reload_at_a_time(monkeypatch, tmp_path):
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
     entered = asyncio.Event()
@@ -475,8 +512,7 @@ async def test_reload_malformed_config_keeps_old_state(tmp_path, caplog):
     old_registry = state.current.registry
     config_path.write_text("!!! not valid TOML [[[\n")
     caplog.set_level(logging.ERROR)
-    assert await entry._reload_gateway(
-        state, str(config_path)) is False
+    assert await entry._reload_gateway(state, str(config_path)) is False
     # the OLD state keeps serving (identity: never swapped)
     await _assert_old_state_serves(state, app, old_registry)
     # the error is logged naming the file
@@ -484,7 +520,7 @@ async def test_reload_malformed_config_keeps_old_state(tmp_path, caplog):
 
 
 async def test_reload_missing_key_file_keeps_old_state(tmp_path, caplog):
-    config_path, state, app = _fail_safe_fixture(tmp_path)
+    _config_path, state, app = _fail_safe_fixture(tmp_path)
     old_registry = state.current.registry
     v2_path = tmp_path / "config-v2.toml"
     v2_path.write_text(MISSING_KEY_V2)  # references missing.key
@@ -502,32 +538,35 @@ async def test_reload_seeded_endpoints_survive_and_route(tmp_path):
     # A destination declared with a seeded `models` list lists +
     # routes like any declared destination; the reload (config.toml
     # ONLY) rebuilds it identically.
-    config_text = V1 + """
+    config_text = (
+        V1
+        + """
 [gateway.destinations.px]
 base_url = "http://px.invalid:9"
 models = ["Px-Model"]
 """
+    )
     config_path = write_base_config(tmp_path, config_text)
     state = _state_for(config_path)
     # the seeded destination IS a destination of the built state
     assert [d.base_url for d in state.current.registry.destinations] == [
-        "http://d1.invalid:1", "http://px.invalid:9"]
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+        "http://d1.invalid:1",
+        "http://px.invalid:9",
+    ]
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     async with _client(app) as client:
-        listed = {m["id"] for m in
-                  (await client.get("/v1/models")).json()["data"]}
+        listed = {m["id"] for m in (await client.get("/v1/models")).json()["data"]}
         assert {"qwen4", "Px-Model"} <= listed  # seeded model listed
-        r = await client.post("/v1/chat/completions",
-                              json=_chat("Px-Model"))
+        r = await client.post("/v1/chat/completions", json=_chat("Px-Model"))
         assert r.status_code == 200  # seeded endpoint ROUTES
     # a SIGHUP-style reload rebuilds the seeded destination identically
     v2_path = tmp_path / "config-v2.toml"
     v2_path.write_text(config_text)
-    assert await entry._reload_gateway(
-        state, str(v2_path)) is True
+    assert await entry._reload_gateway(state, str(v2_path)) is True
     assert [d.base_url for d in state.current.registry.destinations] == [
-        "http://d1.invalid:1", "http://px.invalid:9"]
+        "http://d1.invalid:1",
+        "http://px.invalid:9",
+    ]
 
 
 # -- (d) strategy instances rebuilt: rotation state resets (pinned) ------------
@@ -542,8 +581,7 @@ async def test_reload_rebuilds_strategy_instances_rotation_resets(tmp_path):
         contacted.append(request.url.host)
         return httpx.Response(200, json={"model": "m", "choices": []})
 
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(handler))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(handler))
     async with _client(app) as client:
         r = await client.post("/v1/chat/completions", json=_chat())
         assert r.status_code == 200
@@ -552,12 +590,13 @@ async def test_reload_rebuilds_strategy_instances_rotation_resets(tmp_path):
         old_overrides = state.current.selection_policy_overrides
         v2_path = tmp_path / "config-v2.toml"
         v2_path.write_text(RR)  # identical config, new file
-        assert await entry._reload_gateway(
-            state, str(v2_path)) is True
+        assert await entry._reload_gateway(state, str(v2_path)) is True
         # REBUILT: a fresh instance per presented name (not migrated)
         assert state.current.selection_policy_overrides is not old_overrides
-        assert (state.current.selection_policy_overrides["qwen4"]
-                is not old_overrides["qwen4"])
+        assert (
+            state.current.selection_policy_overrides["qwen4"]
+            is not old_overrides["qwen4"]
+        )
         r = await client.post("/v1/chat/completions", json=_chat())
         assert r.status_code == 200
         # rotation state RESET: the rebuilt instance leads d1 again
@@ -568,8 +607,7 @@ async def test_reload_rebuilds_strategy_instances_rotation_resets(tmp_path):
 # -- (e) scheduler rebuilt: old stopped (no leaks), new started, new knobs -----
 
 
-async def test_reload_rebuilds_scheduler_old_stopped_new_started(
-        monkeypatch, tmp_path):
+async def test_reload_rebuilds_scheduler_old_stopped_new_started(monkeypatch, tmp_path):
     from reallms_gateway.gateway import probe as probe_module
 
     built: list = []
@@ -594,8 +632,7 @@ async def test_reload_rebuilds_scheduler_old_stopped_new_started(
     monkeypatch.setattr(probe_module, "ProbeScheduler", Spy)
     config_path = write_base_config(tmp_path, PROBE_V1)
     state = _state_for(config_path)
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     v2_path = tmp_path / "config-v2.toml"
     v2_path.write_text(PROBE_V2)
     async with app.router.lifespan_context(app):
@@ -616,27 +653,25 @@ async def test_reload_rebuilds_scheduler_old_stopped_new_started(
         assert starts == [built[0], built[1]]
     # shutdown stopped the CURRENT (new) scheduler; no task leaks
     assert stops == [built[0], built[1]]
-    leaked = {task for task in asyncio.all_tasks()
-              if task is not asyncio.current_task()}
+    leaked = {
+        task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+    }
     assert not leaked
 
 
 # -- (f) re-disclosure + topology lines (consequence -> NEW state) ---------------
 
 
-async def test_reload_rediscloses_and_emits_topology_lines(
-        tmp_path, capsys, caplog):
+async def test_reload_rediscloses_and_emits_topology_lines(tmp_path, capsys, caplog):
     config_path = write_base_config(tmp_path, TOPO_V1)
     state = _state_for(config_path)
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     # the operator swaps the second destination: v2 declares d1 (now
     # WITHOUT a seed) + d3 (seeded)
     v2_path = tmp_path / "config-v2.toml"
     v2_path.write_text(TOPO_V2)
     caplog.set_level(logging.INFO)
-    assert await entry._reload_gateway(
-        state, str(v2_path)) is True
+    assert await entry._reload_gateway(state, str(v2_path)) is True
     # Re-disclosure through the SAME sanitized renderer, with a
     # one-line reload prefix; the block reflects the NEW config
     out = capsys.readouterr().out
@@ -644,18 +679,23 @@ async def test_reload_rediscloses_and_emits_topology_lines(
     assert "gateway startup policy\n" in out
     # the NEW state's candidate: d3 declared + seeded, serving qwen4
     # (d1 declares no models in the v2 world)
-    assert ("    1. d3 | provenance=declared "
-            "| priority=none | health: unknown (not yet probed)") in out
+    assert (
+        "    1. d3 | provenance=declared "
+        "| priority=none | health: unknown (not yet probed)"
+    ) in out
     # One line per ADDED/REMOVED destination through the existing
     # sink; the consequence references the NEW registry + groups
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "reallms_gateway.__main__"
+    ]
     assert "availability: d2 removed" in lines
-    assert ("availability: d3 registered; "
-            "view: qwen4 served by d3") in lines
+    assert ("availability: d3 registered; view: qwen4 served by d3") in lines
     # removals report before additions (deterministic order)
     assert lines.index("availability: d2 removed") < lines.index(
-        "availability: d3 registered; view: qwen4 served by d3")
+        "availability: d3 registered; view: qwen4 served by d3"
+    )
     # exactly ONE candidate view per committed reload: the dump after
     # the event loop (the reload sink suppresses the per-event view,
     # so N topology events do NOT produce N identical dumps)
@@ -664,7 +704,8 @@ async def test_reload_rediscloses_and_emits_topology_lines(
 
 
 async def test_reload_logs_complete_candidate_view_without_topology_change(
-        tmp_path, caplog):
+    tmp_path, caplog
+):
     # operator scenario: a reload with NO destination change - no
     # registered/removed line fires - the COMPLETE candidate map is
     # still logged once (the live topology is visible on every
@@ -676,8 +717,11 @@ async def test_reload_logs_complete_candidate_view_without_topology_change(
     v2_path.write_text(V1)
     caplog.set_level(logging.INFO)
     assert await entry._reload_gateway(state, str(v2_path)) is True
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "reallms_gateway.__main__"]
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "reallms_gateway.__main__"
+    ]
     # no availability line fired (no destination changed) ...
     assert not [m for m in lines if m.startswith("availability:")]
     # ... but the complete candidate map was logged exactly once
@@ -690,14 +734,13 @@ async def test_reload_logs_complete_candidate_view_without_topology_change(
 # -- (g) the guard scope recomputes per request from the holder -----------------
 
 
-async def test_reload_adding_credential_recomputes_host_guard_scope(
-        tmp_path):
-    config_path, state, app = _fail_safe_fixture(tmp_path)
+async def test_reload_adding_credential_recomputes_host_guard_scope(tmp_path):
+    _config_path, state, app = _fail_safe_fixture(tmp_path)
     async with _client(app) as client:
         # v1: unauthenticated mode - the pre-parse guard is armed
         r = await client.post(
-            "/v1/chat/completions", json=_chat(),
-            headers={"Host": "evil.example"})
+            "/v1/chat/completions", json=_chat(), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 403
         # reload ADDS the global key: the guard scope must recompute -
         # keyed rules apply to NEW requests (a frozen scope would keep
@@ -707,18 +750,19 @@ async def test_reload_adding_credential_recomputes_host_guard_scope(
         v2_path.write_text(KEY_V1)
         assert await entry._reload_gateway(state, str(v2_path)) is True
         r = await client.post(
-            "/v1/chat/completions", json=_chat(),
-            headers={"Host": "evil.example",
-                     "Authorization": f"Bearer {GW_KEY}"})
+            "/v1/chat/completions",
+            json=_chat(),
+            headers={"Host": "evil.example", "Authorization": f"Bearer {GW_KEY}"},
+        )
         assert r.status_code == 200  # keyed: served under foreign Host
         r = await client.post(
-            "/v1/chat/completions", json=_chat(),
-            headers={"Host": "evil.example"})
+            "/v1/chat/completions", json=_chat(), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 401  # keyed: bearer auth is THE defense
         r = await client.get(
             "/v1/models",
-            headers={"Host": "evil.example",
-                     "Authorization": f"Bearer {GW_KEY}"})
+            headers={"Host": "evil.example", "Authorization": f"Bearer {GW_KEY}"},
+        )
         assert r.status_code == 200
 
 
@@ -726,13 +770,12 @@ async def test_reload_removing_global_key_rearms_host_guard(tmp_path):
     (tmp_path / "gw.key").write_text(GW_KEY + "\n")
     config_path = write_base_config(tmp_path, KEY_V1)
     state = _state_for(config_path)
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     async with _client(app) as client:
         # v1: keyed deployment - foreign Host without a key -> 401
         r = await client.post(
-            "/v1/chat/completions", json=_chat(),
-            headers={"Host": "evil.example"})
+            "/v1/chat/completions", json=_chat(), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 401
         # reload REMOVES the global key: the guard must re-arm -
         # foreign Host on the now-unauthenticated deployment -> 403
@@ -740,8 +783,8 @@ async def test_reload_removing_global_key_rearms_host_guard(tmp_path):
         v2_path.write_text(V1)
         assert await entry._reload_gateway(state, str(v2_path)) is True
         r = await client.post(
-            "/v1/chat/completions", json=_chat(),
-            headers={"Host": "evil.example"})
+            "/v1/chat/completions", json=_chat(), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 403
 
 
@@ -751,29 +794,27 @@ async def test_reload_host_check_off_serves_foreign_host(tmp_path):
     # reload -> foreign Host served WITHOUT a restart.
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     async with _client(app) as client:
         # defense ON (default): foreign Host -> 403 on both routes
-        r = await client.get("/v1/models",
-                             headers={"Host": "evil.example"})
+        r = await client.get("/v1/models", headers={"Host": "evil.example"})
         assert r.status_code == 403
-        r = await client.post("/v1/chat/completions", json=_chat(),
-                              headers={"Host": "evil.example"})
+        r = await client.post(
+            "/v1/chat/completions", json=_chat(), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 403
     # the operator turns the defense off; the knob lands in [gateway]
     # BEFORE any sub-table (a bare key after a table header would
     # belong to that table)
     v2_path = tmp_path / "config-v2.toml"
-    v2_path.write_text(
-        V1.replace("[gateway]\n", "[gateway]\nhost_check = false\n", 1))
+    v2_path.write_text(V1.replace("[gateway]\n", "[gateway]\nhost_check = false\n", 1))
     assert await entry._reload_gateway(state, str(v2_path)) is True
     async with _client(app) as client:
-        r = await client.get("/v1/models",
-                             headers={"Host": "evil.example"})
+        r = await client.get("/v1/models", headers={"Host": "evil.example"})
         assert r.status_code == 200
-        r = await client.post("/v1/chat/completions", json=_chat(),
-                              headers={"Host": "evil.example"})
+        r = await client.post(
+            "/v1/chat/completions", json=_chat(), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 200
 
 
@@ -785,7 +826,7 @@ class _CountingScheduler:
     """Fake probe scheduler: counts start/stop calls, spawns NO tasks
     (the shutdown-race test must never spawn real probe work)."""
 
-    instances: list = []
+    instances: ClassVar[list] = []
 
     def __init__(self, *args, **kwargs):
         self.starts = 0
@@ -800,7 +841,8 @@ class _CountingScheduler:
 
 
 async def test_reload_after_shutdown_began_skips_new_scheduler_start(
-        monkeypatch, tmp_path):
+    monkeypatch, tmp_path
+):
     from reallms_gateway.gateway import probe as probe_module
 
     del _CountingScheduler.instances[:]
@@ -822,7 +864,8 @@ async def test_reload_after_shutdown_began_skips_new_scheduler_start(
     # the swap stands (harmless: the server is already down)...
     assert state.current.registry is not old_registry
     assert [d.base_url for d in state.current.registry.destinations] == [
-        "http://d2.invalid:2"]
+        "http://d2.invalid:2"
+    ]
     # ...but the NEW scheduler is NEVER started (no post-shutdown probe
     # tasks); the old one was stopped by the reload
     old, new = _CountingScheduler.instances
@@ -832,7 +875,8 @@ async def test_reload_after_shutdown_began_skips_new_scheduler_start(
 
 
 async def test_aborted_reload_keeps_old_scheduler_running(
-        monkeypatch, tmp_path, caplog):
+    monkeypatch, tmp_path, caplog
+):
     # Direct pin of the stop-AFTER-commit ordering: an ABORTED reload
     # never stops the old probe scheduler - the fail-safe row keeps
     # the old state FULLY serving, probing included. The shutdown-race
@@ -852,8 +896,7 @@ async def test_aborted_reload_keeps_old_scheduler_running(
     # the operator corrupts the config -> the reload aborts
     config_path.write_text("!!! not valid TOML [[[\n")
     caplog.set_level(logging.ERROR)
-    assert await entry._reload_gateway(
-        state, str(config_path)) is False
+    assert await entry._reload_gateway(state, str(config_path)) is False
     # the fail-safe row: the old state keeps serving WITH probing -
     # the old scheduler was NOT stopped
     await _assert_old_state_serves(state, app, old_state.registry)
@@ -867,8 +910,7 @@ async def test_aborted_reload_keeps_old_scheduler_running(
         raise ValueError("synthetic build failure")
 
     monkeypatch.setattr(entry, "_assemble", boom)
-    assert await entry._reload_gateway(
-        state, str(config_path)) is False
+    assert await entry._reload_gateway(state, str(config_path)) is False
     assert old_scheduler.stops == 0
     assert _error_records(caplog, "ValueError: synthetic build failure")
 
@@ -876,8 +918,7 @@ async def test_aborted_reload_keeps_old_scheduler_running(
 async def test_lifespan_shutdown_marks_state_shutting_down(tmp_path):
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
-    app = create_gateway_app(state=state,
-                             transport=httpx.MockTransport(_ok))
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
     # RED pre-fix: AttributeError - the field does not exist yet
     assert state.shutting_down is False
     async with app.router.lifespan_context(app):
@@ -913,7 +954,8 @@ async def _run_one_chained_reload(monkeypatch, state, config_path):
 
 
 async def test_chained_reload_task_logs_post_swap_failure(
-        monkeypatch, tmp_path, caplog):
+    monkeypatch, tmp_path, caplog
+):
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
     old_registry = state.current.registry
@@ -934,19 +976,20 @@ async def test_chained_reload_task_logs_post_swap_failure(
     assert task.done() and task.exception() is None
     # the failure is logged: type name + message only (never key
     # material)
-    msgs = [r.getMessage() for r in caplog.records
-            if r.levelname == "ERROR"]
-    assert any("RuntimeError" in m
-               and "disclosure render failed mid-reload" in m
-               for m in msgs)
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(
+        "RuntimeError" in m and "disclosure render failed mid-reload" in m for m in msgs
+    )
     # serving state intact: the swap stands
     assert state.current.registry is not old_registry
     assert [d.base_url for d in state.current.registry.destinations] == [
-        "http://d2.invalid:2"]
+        "http://d2.invalid:2"
+    ]
 
 
 async def test_chained_reload_task_logs_nothing_on_success(
-        monkeypatch, tmp_path, caplog):
+    monkeypatch, tmp_path, caplog
+):
     # pin: the chained-reload wrapper adds NO log output to the successful path
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
@@ -962,8 +1005,7 @@ async def test_chained_reload_task_logs_nothing_on_success(
 # uvicorn's logging surface: the dictConfig loggers plus the asgi
 # logger Config.configure_logging touches (verified against the
 # installed uvicorn 0.56.0).
-UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access",
-                   "uvicorn.asgi")
+UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
 
 
 def _saved_logger_levels(names) -> dict:
@@ -981,12 +1023,14 @@ async def test_reload_reapplies_log_level(tmp_path):
     # level at the commit point
     root = logging.getLogger()
     previous_root = root.level
-    previous_uvicorn = _saved_logger_levels(UVICORN_LOGGERS + ("httpx",))
+    previous_uvicorn = _saved_logger_levels((*UVICORN_LOGGERS, "httpx"))
     root.setLevel(logging.INFO)
     try:
         config_path = write_base_config(tmp_path, V1)
         state = _state_for(config_path)
-        v2_text = MINIMAL + """
+        v2_text = (
+            MINIMAL
+            + """
 log_level = "DEBUG"
 
 [gateway.model_groups]
@@ -996,6 +1040,7 @@ qwen4 = "qwen4*"
 base_url = "http://d1.invalid:1"
 models = ["Qwen4-A"]
 """
+        )
         v2_path = tmp_path / "config-v2.toml"
         v2_path.write_text(v2_text)
         assert await entry._reload_gateway(state, str(v2_path)) is True
@@ -1015,7 +1060,7 @@ async def test_aborted_reload_keeps_log_level(tmp_path):
     # httpx keep their saved levels
     root = logging.getLogger()
     previous_root = root.level
-    previous_uvicorn = _saved_logger_levels(UVICORN_LOGGERS + ("httpx",))
+    previous_uvicorn = _saved_logger_levels((*UVICORN_LOGGERS, "httpx"))
     root.setLevel(logging.INFO)
     try:
         config_path = write_base_config(tmp_path, V1)
@@ -1026,22 +1071,20 @@ async def test_aborted_reload_keeps_log_level(tmp_path):
         assert root.level == logging.INFO
         for name in UVICORN_LOGGERS:
             assert logging.getLogger(name).level == previous_uvicorn[name]
-        assert logging.getLogger("httpx").level == \
-            previous_uvicorn["httpx"]
+        assert logging.getLogger("httpx").level == previous_uvicorn["httpx"]
     finally:
         root.setLevel(previous_root)
         _restore_logger_levels(previous_uvicorn)
 
 
-async def test_committed_reload_gates_per_request_families(tmp_path,
-                                                           caplog):
+async def test_committed_reload_gates_per_request_families(tmp_path, caplog):
     # the reload re-applies the per-request gate directly (no
     # uvicorn.run in between): at the INFO knob the httpx traces and
     # the uvicorn access log sit at WARNING (silent at INFO) while the
     # gateway's own INFO logging passes
     root = logging.getLogger()
     previous_root = root.level
-    saved = _saved_logger_levels(UVICORN_LOGGERS + ("httpx",))
+    saved = _saved_logger_levels((*UVICORN_LOGGERS, "httpx"))
     config_path = write_base_config(tmp_path, V1)
     state = _state_for(config_path)
     v2_path = tmp_path / "config-v2.toml"

@@ -26,14 +26,17 @@ Fakes only - never a real backend.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import httpx
-import logging
 import pytest
 
 from reallms_gateway.gateway.disclosure import AvailabilityEvent
 from reallms_gateway.gateway.probe import (
-    ProbeScheduler, capability_metadata, promote_served)
+    ProbeScheduler,
+    capability_metadata,
+    promote_served,
+)
 from reallms_gateway.gateway.registry import (
     HEALTH_ALIVE,
     HEALTH_DEAD,
@@ -45,7 +48,6 @@ from reallms_gateway.gateway.registry import (
     RegistryError,
     is_demoted,
 )
-
 
 # -- fakes / helpers ----------------------------------------------------------
 
@@ -69,8 +71,13 @@ class _FakeFetch:
         return list(self.models)
 
 
-def _declare(reg: DestinationRegistry, dest_id: str, url: str,
-             priority: int | None = None, models: dict | None = None) -> None:
+def _declare(
+    reg: DestinationRegistry,
+    dest_id: str,
+    url: str,
+    priority: int | None = None,
+    models: dict | None = None,
+) -> None:
     """Declare a destination; seed its known model set when models are
     given (a static-only destination stays empty until probing)."""
     reg.register(Destination(id=dest_id, base_url=url, priority=priority))
@@ -83,13 +90,18 @@ def _event_sink() -> tuple[list[AvailabilityEvent], object]:
     return events, events.append
 
 
-def _scheduler(registry, fetch, *, timeout=1.0, interval=30.0, stale=60.0,
-               sink=None, clock=None):
+def _scheduler(  # noqa: PLR0913 -- the helper mirrors the scheduler's knob surface
+    registry, fetch, *, timeout=1.0, interval=30.0, stale=60.0, sink=None, clock=None
+):
     return ProbeScheduler(
-        registry, fetch, probe_timeout_seconds=timeout,
-        heartbeat_interval_seconds=interval, stale_after_seconds=stale,
+        registry,
+        fetch,
+        probe_timeout_seconds=timeout,
+        heartbeat_interval_seconds=interval,
+        stale_after_seconds=stale,
         on_event=sink,
-        clock=clock if clock is not None else (lambda: 0.0))
+        clock=clock if clock is not None else (lambda: 0.0),
+    )
 
 
 async def _settle_top_ups(sched, limit=100):
@@ -103,8 +115,7 @@ async def _settle_top_ups(sched, limit=100):
     raise AssertionError("top-up tasks did not settle")
 
 
-async def _top_up_and_settle(registry, fetch, presented, *, stale=60.0,
-                             clock=None):
+async def _top_up_and_settle(registry, fetch, presented, *, stale=60.0, clock=None):
     """The deterministic two-speed flow: top_up the selected candidates for
     ``presented`` and let the background probes settle."""
     sched = _scheduler(registry, fetch, stale=stale, clock=clock)
@@ -121,10 +132,12 @@ def test_scheduler_rejects_nonpositive_or_non_numeric_knobs(bad):
     # already checks them; this is the second line of defence for
     # direct/embedded construction)
     with pytest.raises(ValueError, match="must be a positive number"):
-        ProbeScheduler(DestinationRegistry([]),
-                       probe_timeout_seconds=bad,
-                       heartbeat_interval_seconds=30.0,
-                       stale_after_seconds=60.0)
+        ProbeScheduler(
+            DestinationRegistry([]),
+            probe_timeout_seconds=bad,
+            heartbeat_interval_seconds=30.0,
+            stale_after_seconds=60.0,
+        )
 
 
 async def test_event_sink_failure_never_crashes_the_scheduler(caplog):
@@ -134,8 +147,7 @@ async def test_event_sink_failure_never_crashes_the_scheduler(caplog):
     def bad_sink(event):
         raise RuntimeError("sink exploded")
 
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     sched = _scheduler(reg, _FakeFetch(), interval=3600.0, sink=bad_sink)
     caplog.set_level(logging.WARNING)
     sched.start()
@@ -166,10 +178,10 @@ def test_health_defaults_to_unknown_neutral():
 
 
 def test_set_health_stores_record_and_rejects_unknown_candidate():
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
-    record = CandidateHealth(state=HEALTH_ALIVE, last_seen=12.5,
-                             context=4096, thinking=True)
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
+    record = CandidateHealth(
+        state=HEALTH_ALIVE, last_seen=12.5, context=4096, thinking=True
+    )
     reg.set_health("http://d.invalid:1", record)
     assert reg.health("http://d.invalid:1") == record
     with pytest.raises(RegistryError, match="unknown candidate"):
@@ -177,33 +189,28 @@ def test_set_health_stores_record_and_rejects_unknown_candidate():
 
 
 def test_update_models_replaces_set_preserving_hints_per_key():
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
-    reg.update_models("http://d.invalid:1",
-                      {"m1": {"context": 100}})
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
+    reg.update_models("http://d.invalid:1", {"m1": {"context": 100}})
     # per-key merge: m1 keeps its recorded hint; m2 joins; absent m1 kept
-    result = reg.update_models("http://d.invalid:1",
-                               {"m1": {}, "m2": {"reasoning": True}})
-    assert result == {"m1": {"context": 100},
-                      "m2": {"reasoning": True}}
+    result = reg.update_models(
+        "http://d.invalid:1", {"m1": {}, "m2": {"reasoning": True}}
+    )
+    assert result == {"m1": {"context": 100}, "m2": {"reasoning": True}}
     # a model absent from the probed set is dropped (no stale leakage)
     result = reg.update_models("http://d.invalid:1", {"m2": {}})
     assert result == {"m2": {"reasoning": True}}
     # the live selection sees the refreshed set
-    assert [c.destination.id
-            for c in reg.select_candidates("m2", {})] == ["d"]
+    assert [c.destination.id for c in reg.select_candidates("m2", {})] == ["d"]
     assert reg.select_candidates("m1", {}) == []
 
 
 def test_update_models_fills_static_only_destination():
     # static-only candidates contribute no models until probing fills
     # them in (test_gateway_registry.py pins the pre-probe behavior)
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     assert reg.select_candidates("fresh-model", {}) == []
     reg.update_models("http://d.invalid:1", {"fresh-model": {}})
-    assert [c.destination.id
-            for c in reg.select_candidates("fresh-model", {})] == ["d"]
+    assert [c.destination.id for c in reg.select_candidates("fresh-model", {})] == ["d"]
 
 
 def test_update_models_rejects_unknown_candidate():
@@ -232,12 +239,11 @@ def test_candidates_enumerates_declared_only():
 
 def test_probed_down_demoted_never_excluded():
     reg = DestinationRegistry()
-    _declare(reg, "hi", "http://hi.invalid:1", priority=0,
-             models={"qwen4-x": {}})
-    _declare(reg, "lo", "http://lo.invalid:1", priority=1,
-             models={"qwen4-x": {}})
-    reg.set_health("http://hi.invalid:1",
-                   CandidateHealth(state=HEALTH_DEAD, last_seen=5.0))
+    _declare(reg, "hi", "http://hi.invalid:1", priority=0, models={"qwen4-x": {}})
+    _declare(reg, "lo", "http://lo.invalid:1", priority=1, models={"qwen4-x": {}})
+    reg.set_health(
+        "http://hi.invalid:1", CandidateHealth(state=HEALTH_DEAD, last_seen=5.0)
+    )
     candidates = reg.select_candidates("qwen4-x", {})
     # fresh probed-down demoted BELOW the less-preferred candidate ...
     assert [c.destination.id for c in candidates] == ["lo", "hi"]
@@ -247,12 +253,9 @@ def test_probed_down_demoted_never_excluded():
 
 def test_demotion_preserves_relative_order_within_group():
     reg = DestinationRegistry()
-    _declare(reg, "a", "http://a.invalid:1", priority=0,
-             models={"qwen4-x": {}})
-    _declare(reg, "b", "http://b.invalid:1", priority=1,
-             models={"qwen4-x": {}})
-    _declare(reg, "c", "http://c.invalid:1", priority=2,
-             models={"qwen4-x": {}})
+    _declare(reg, "a", "http://a.invalid:1", priority=0, models={"qwen4-x": {}})
+    _declare(reg, "b", "http://b.invalid:1", priority=1, models={"qwen4-x": {}})
+    _declare(reg, "c", "http://c.invalid:1", priority=2, models={"qwen4-x": {}})
     reg.set_health("http://a.invalid:1", CandidateHealth(state=HEALTH_DEAD))
     reg.set_health("http://c.invalid:1", CandidateHealth(state=HEALTH_DEAD))
     candidates = reg.select_candidates("qwen4-x", {})
@@ -265,20 +268,27 @@ def test_alive_and_unknown_keep_neutral_standing():
     # group keeping the base (priority/declaration) order; only the
     # dead candidate moves, below both
     reg = DestinationRegistry()
-    _declare(reg, "unknown-first", "http://u.invalid:1", priority=5,
-             models={"qwen4-x": {}})
-    _declare(reg, "alive-second", "http://a.invalid:1", priority=0,
-             models={"qwen4-x": {}})
-    _declare(reg, "dead-third", "http://d.invalid:1", priority=0,
-             models={"qwen4-x": {}})
-    reg.set_health("http://a.invalid:1", CandidateHealth(state=HEALTH_ALIVE,
-                                                          last_seen=1.0))
+    _declare(
+        reg, "unknown-first", "http://u.invalid:1", priority=5, models={"qwen4-x": {}}
+    )
+    _declare(
+        reg, "alive-second", "http://a.invalid:1", priority=0, models={"qwen4-x": {}}
+    )
+    _declare(
+        reg, "dead-third", "http://d.invalid:1", priority=0, models={"qwen4-x": {}}
+    )
+    reg.set_health(
+        "http://a.invalid:1", CandidateHealth(state=HEALTH_ALIVE, last_seen=1.0)
+    )
     reg.set_health("http://d.invalid:1", CandidateHealth(state=HEALTH_DEAD))
     candidates = reg.select_candidates("qwen4-x", {})
     # base order: alive-second (prio 0), dead-third (prio 0), then
     # unknown-first (prio 5); dead demoted below the neutral group
     assert [c.destination.id for c in candidates] == [
-        "alive-second", "unknown-first", "dead-third"]
+        "alive-second",
+        "unknown-first",
+        "dead-third",
+    ]
 
 
 # -- scheduler: lifecycle -------------------------------------------------------
@@ -298,8 +308,7 @@ async def test_first_round_immediate_at_start():
     async def fetch(candidate):
         return ["m"]
 
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     sched = _scheduler(reg, fetch, interval=3600.0, sink=sink)
     sched.start()
     try:
@@ -313,21 +322,20 @@ async def test_stop_cancels_all_tasks_no_leaks():
     async def hang(candidate):
         await asyncio.Event().wait()
 
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     sched = _scheduler(reg, hang, timeout=60.0, interval=0.01)
     await sched.stop()  # stop before start: no-op, no error
     sched.start()
     await asyncio.sleep(0)  # let the task begin its in-flight probe
     await sched.stop()
-    leaked = {task for task in asyncio.all_tasks()
-              if task is not asyncio.current_task()}
+    leaked = {
+        task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+    }
     assert not leaked  # no task leaks: nothing survives stop()
 
 
 async def test_start_twice_is_refused():
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     sched = _scheduler(reg, _FakeFetch())
     sched.start()
     try:
@@ -342,8 +350,7 @@ async def test_start_twice_is_refused():
 
 async def test_rounds_record_injected_clock_time():
     now = [100.0]
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     sched = _scheduler(reg, _FakeFetch(), clock=lambda: now[0])
     await sched.probe_round()
     health = reg.health("http://d.invalid:1")
@@ -359,8 +366,7 @@ async def test_success_emits_one_transition_then_silence():
     # no-change probe emits nothing. Pre-seeded model set == probed
     # set, so no model-set event interferes.
     events, sink = _event_sink()
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m-probed": {}})
     sched = _scheduler(reg, _FakeFetch(), sink=sink)
     await sched.probe_round()
@@ -376,8 +382,7 @@ async def test_success_emits_one_transition_then_silence():
 
 async def test_failure_after_alive_emits_dead_once_then_silence():
     events, sink = _event_sink()
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m-probed": {}})
     fetch = _FakeFetch()
     sched = _scheduler(reg, fetch, sink=sink)
@@ -389,7 +394,10 @@ async def test_failure_after_alive_emits_dead_once_then_silence():
     assert len(events) == 2
     event = events[1]
     assert (event.kind, event.old_state, event.new_state) == (
-        "state_transition", HEALTH_ALIVE, HEALTH_DEAD)
+        "state_transition",
+        HEALTH_ALIVE,
+        HEALTH_DEAD,
+    )
     assert event.reason == "probe failed: ConnectError"
     await sched.probe_round()  # still failing: dead stays dead, silent
     assert len(events) == 2
@@ -401,8 +409,7 @@ async def test_flap_events_refresh_view_no_stale_capability():
     # transition, model-set changes emitted, stale capabilities gone
     # neutral/alive standing restored after recovery.
     events, sink = _event_sink()
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m1": {"context": 8192}})
     fetch = _FakeFetch(models=("m1", "m2"))
     sched = _scheduler(reg, fetch, sink=sink)
@@ -417,8 +424,7 @@ async def test_flap_events_refresh_view_no_stale_capability():
     fetch.mode = "fail"
     await sched.probe_round()  # disappears: alive -> dead
     assert len(events) == 3
-    assert (events[2].old_state, events[2].new_state) == (
-        HEALTH_ALIVE, HEALTH_DEAD)
+    assert (events[2].old_state, events[2].new_state) == (HEALTH_ALIVE, HEALTH_DEAD)
 
     fetch.mode = "ok"
     fetch.models = ["m3"]  # returns with a CHANGED set (m1 gone)
@@ -442,10 +448,8 @@ async def test_probe_ignoring_destination_keeps_neutral_standing():
     # standing - never permanently demoted for ignoring pings.
     events, sink = _event_sink()
     reg = DestinationRegistry()
-    _declare(reg, "ignorer", "http://i.invalid:1", priority=0,
-             models={"qwen4-x": {}})
-    _declare(reg, "other", "http://o.invalid:1", priority=1,
-             models={"qwen4-x": {}})
+    _declare(reg, "ignorer", "http://i.invalid:1", priority=0, models={"qwen4-x": {}})
+    _declare(reg, "other", "http://o.invalid:1", priority=1, models={"qwen4-x": {}})
     fetch = _FakeFetch()
     fetch.mode = "fail"
     sched = _scheduler(reg, fetch, sink=sink)
@@ -459,8 +463,7 @@ async def test_probe_ignoring_destination_keeps_neutral_standing():
 
 
 async def test_probe_timeout_fails_with_reason():
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m-probed": {}})
     fetch = _FakeFetch()
     events, sink = _event_sink()
@@ -493,18 +496,18 @@ async def test_probe_failure_isolation_between_destinations():
     assert reg.health("http://d2.invalid:1").state == HEALTH_ALIVE
     # d1's failure produced NO event (no transition: unknown stays);
     # d2's own event: the alive transition (model set unchanged)
-    assert [(e.target, e.kind) for e in events] == [
-        ("d2", "state_transition")]
+    assert [(e.target, e.kind) for e in events] == [("d2", "state_transition")]
     # admission: both candidates still selectable in base order -
     # d1's probe failure excluded nothing
     assert [c.destination.id for c in reg.select_candidates("qwen4-x", {})] == [
-        "d1", "d2"]
+        "d1",
+        "d2",
+    ]
 
 
 async def test_model_set_change_event_content():
     events, sink = _event_sink()
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m1": {}})
     fetch = _FakeFetch(models=("m1",))
     sched = _scheduler(reg, fetch, sink=sink)
@@ -516,17 +519,22 @@ async def test_model_set_change_event_content():
     assert len(events) == 2
     event = events[1]
     assert (event.kind, event.old_state, event.new_state) == (
-        "model_set_change", "m1", "m1, m2")
+        "model_set_change",
+        "m1",
+        "m1, m2",
+    )
     fetch.models = []
     await sched.probe_round()  # set empties: "(empty)" rendering
     assert len(events) == 3
     assert (events[2].kind, events[2].old_state, events[2].new_state) == (
-        "model_set_change", "m1, m2", "(empty)")
+        "model_set_change",
+        "m1, m2",
+        "(empty)",
+    )
 
 
 async def test_scheduler_without_event_sink_runs():
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     sched = _scheduler(reg, _FakeFetch())  # on_event defaults to None
     await sched.probe_round()
     assert reg.health("http://d.invalid:1").state == HEALTH_ALIVE
@@ -555,13 +563,21 @@ def test_capability_metadata_edges():
     assert capability_metadata([{}]) == {"context": None, "thinking": None}
     # bool is not a valid context window (isinstance(True, int) trap)
     assert capability_metadata([{"m": {"context": True}}]) == {
-        "context": None, "thinking": None}
+        "context": None,
+        "thinking": None,
+    }
     # reasoning hints present, none true -> known False; any true -> True
     assert capability_metadata([{"m": {"reasoning": False}}]) == {
-        "context": None, "thinking": False}
-    assert capability_metadata(
-        [{"m": {"reasoning": False}}, {"n": {"reasoning": True}}]
-    )["thinking"] is True
+        "context": None,
+        "thinking": False,
+    }
+    assert (
+        capability_metadata([{"m": {"reasoning": False}}, {"n": {"reasoning": True}}])[
+            "thinking"
+        ]
+        is True
+    )
+
 
 # -- last_attempt (every probe ATTEMPT, success or failure) -----------------------
 
@@ -570,8 +586,7 @@ async def test_last_attempt_recorded_on_success_and_failure():
     # last_attempt: the clock time of the last probe ATTEMPT (recorded
     # on EVERY attempt); last_seen stays SUCCESS-only.
     now = [100.0]
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     fetch = _FakeFetch()
     sched = _scheduler(reg, fetch, clock=lambda: now[0])
     await sched.probe_round()
@@ -626,11 +641,12 @@ async def test_top_up_probes_never_attempted_and_stale_candidates():
     # than stale_after_seconds (or never attempted).
     now = [1000.0]
     reg = _topup_registry()
-    reg.set_health("http://d2.invalid:2", CandidateHealth(
-        state=HEALTH_ALIVE, last_seen=900.0, last_attempt=900.0))
+    reg.set_health(
+        "http://d2.invalid:2",
+        CandidateHealth(state=HEALTH_ALIVE, last_seen=900.0, last_attempt=900.0),
+    )
     fetch = _FakeFetch()
-    await _top_up_and_settle(reg, fetch, "qwen4-x", stale=60.0,
-                             clock=lambda: now[0])
+    await _top_up_and_settle(reg, fetch, "qwen4-x", stale=60.0, clock=lambda: now[0])
     # d1 never attempted + d2 stale (1000 - 900 = 100 > 60): both probed
     assert fetch.calls == ["http://d1.invalid:1", "http://d2.invalid:2"]
 
@@ -640,11 +656,12 @@ async def test_top_up_skips_fresh_candidate():
     # boundary (exactly stale_after) counts as fresh (<= gate).
     now = [1000.0]
     reg = _topup_registry()
-    reg.set_health("http://d1.invalid:1", CandidateHealth(
-        state=HEALTH_ALIVE, last_seen=940.0, last_attempt=940.0))
+    reg.set_health(
+        "http://d1.invalid:1",
+        CandidateHealth(state=HEALTH_ALIVE, last_seen=940.0, last_attempt=940.0),
+    )
     fetch = _FakeFetch()
-    await _top_up_and_settle(reg, fetch, "qwen4-x", stale=60.0,
-                             clock=lambda: now[0])
+    await _top_up_and_settle(reg, fetch, "qwen4-x", stale=60.0, clock=lambda: now[0])
     assert fetch.calls == ["http://d2.invalid:2"]  # d1 fresh: skipped
 
 
@@ -658,8 +675,7 @@ async def test_top_up_is_model_scoped():
     _declare(reg, "qwen", "http://q.invalid:1", models={"qwen4-x": {}})
     _declare(reg, "llama", "http://l.invalid:1", models={"llama-4": {}})
     fetch = _FakeFetch()
-    await _top_up_and_settle(reg, fetch, "qwen4-x", stale=60.0,
-                             clock=lambda: now[0])
+    await _top_up_and_settle(reg, fetch, "qwen4-x", stale=60.0, clock=lambda: now[0])
     assert fetch.calls == ["http://q.invalid:1"]
 
 
@@ -670,23 +686,28 @@ def test_dedupe_by_identity_keeps_first_seen_order():
     # once) cannot distinguish this from in-flight dedup (top_up's
     # loop has no yielding await between candidates), so the mechanism
     # is pinned HERE, mutation-verified.
-    shared_a = Candidate(base_url="http://shared.invalid:1",
-                         request_url="http://shared.invalid:1/v1",
-                         models={"m1": {}}, source="d1",
-                         destination=Destination(id="d1",
-                                                 base_url="http://shared.invalid:1"))
-    other = Candidate(base_url="http://other.invalid:1",
-                      request_url="http://other.invalid:1/v1",
-                      models={"m2": {}}, source="d2",
-                      destination=Destination(id="d2",
-                                              base_url="http://other.invalid:1"))
-    shared_b = Candidate(base_url="http://shared.invalid:1",
-                         request_url="http://shared.invalid:1/v1",
-                         models={"m1": {}}, source="d3",
-                         destination=Destination(id="d3",
-                                                 base_url="http://shared.invalid:1"))
-    result = ProbeScheduler._dedupe_by_identity(
-        [shared_a, other, shared_b])
+    shared_a = Candidate(
+        base_url="http://shared.invalid:1",
+        request_url="http://shared.invalid:1/v1",
+        models={"m1": {}},
+        source="d1",
+        destination=Destination(id="d1", base_url="http://shared.invalid:1"),
+    )
+    other = Candidate(
+        base_url="http://other.invalid:1",
+        request_url="http://other.invalid:1/v1",
+        models={"m2": {}},
+        source="d2",
+        destination=Destination(id="d2", base_url="http://other.invalid:1"),
+    )
+    shared_b = Candidate(
+        base_url="http://shared.invalid:1",
+        request_url="http://shared.invalid:1/v1",
+        models={"m1": {}},
+        source="d3",
+        destination=Destination(id="d3", base_url="http://shared.invalid:1"),
+    )
+    result = ProbeScheduler._dedupe_by_identity([shared_a, other, shared_b])
     assert [c.source for c in result] == ["d1", "d2"]
 
 
@@ -697,9 +718,12 @@ async def test_top_up_probes_shared_identity_once():
     # dedup alone produces the identical observable behavior - the
     # input-list dedup is pinned directly by
     # test_dedupe_by_identity_keeps_first_seen_order).
-    reg = DestinationRegistry([
-        Destination(id="d1", base_url="http://shared.invalid:1"),
-        Destination(id="d2", base_url="http://shared.invalid:1")])
+    reg = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://shared.invalid:1"),
+            Destination(id="d2", base_url="http://shared.invalid:1"),
+        ]
+    )
     reg.update_models("http://shared.invalid:1", {"qwen4-x": {}})
     candidates = reg.select_candidates("qwen4-x", {})
     assert len(candidates) == 2  # two ids, one identity
@@ -730,8 +754,12 @@ async def test_top_up_inflight_dedup_then_reprobe_after_staleness():
     now[0] = 1100.0
     await sched.top_up(candidates)
     await _settle_top_ups(sched)
-    assert fetch.calls == ["http://d1.invalid:1", "http://d2.invalid:2",
-                           "http://d1.invalid:1", "http://d2.invalid:2"]
+    assert fetch.calls == [
+        "http://d1.invalid:1",
+        "http://d2.invalid:2",
+        "http://d1.invalid:1",
+        "http://d2.invalid:2",
+    ]
 
 
 async def test_top_up_never_raises_when_probe_fails():
@@ -756,8 +784,7 @@ async def test_heartbeat_loop_skips_round_when_identity_busy():
     now = [1000.0]
     reg = _topup_registry()
     fetch = _GatedFetch()
-    sched = _scheduler(reg, fetch, interval=3600.0, stale=60.0,
-                       clock=lambda: now[0])
+    sched = _scheduler(reg, fetch, interval=3600.0, stale=60.0, clock=lambda: now[0])
     candidate = reg.candidates()[0]
     await sched.top_up([candidate])
     await fetch.started.wait()
@@ -781,8 +808,7 @@ async def test_top_up_stale_baseline_does_not_double_report_model_set_change():
     # SECOND model_set_change for a transition already reported.
     events, sink = _event_sink()
     now = [1000.0]
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m1": {"context": 100}})
     stale_candidate = reg.select_candidates("m1", {})[0]  # request-time copy
     fetch = _FakeFetch(models=("m1",))
@@ -794,7 +820,8 @@ async def test_top_up_stale_baseline_does_not_double_report_model_set_change():
     now[0] = 1061.0
     await sched.probe_round()
     assert [(e.kind, e.old_state, e.new_state) for e in events[1:]] == [
-        ("model_set_change", "m1", "m1, m2")]
+        ("model_set_change", "m1", "m1, m2")
+    ]
     # top-up with the STALE request-time baseline; the server returns
     # the CURRENT set: the transition was already reported, so exactly
     # ONE model_set_change event exists in total.
@@ -811,8 +838,7 @@ async def test_top_up_stale_baseline_does_not_miss_a_real_registry_change():
     # over a REAL registry transition {m2} -> {m1}.
     events, sink = _event_sink()
     now = [1000.0]
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.update_models("http://d.invalid:1", {"m1": {}})
     stale_candidate = reg.select_candidates("m1", {})[0]
     fetch = _FakeFetch(models=("m1",))
@@ -823,7 +849,8 @@ async def test_top_up_stale_baseline_does_not_miss_a_real_registry_change():
     now[0] = 1061.0
     await sched.probe_round()
     assert [(e.kind, e.old_state, e.new_state) for e in events[1:]] == [
-        ("model_set_change", "m1", "m2")]
+        ("model_set_change", "m1", "m2")
+    ]
     # server moved BACK to {m1}: the registry REALLY changed {m2}->{m1}
     fetch.models = ["m1"]
     now[0] = 1130.0
@@ -831,7 +858,8 @@ async def test_top_up_stale_baseline_does_not_miss_a_real_registry_change():
     await _settle_top_ups(sched)
     assert [(e.kind, e.old_state, e.new_state) for e in events[1:]] == [
         ("model_set_change", "m1", "m2"),
-        ("model_set_change", "m2", "m1")]
+        ("model_set_change", "m2", "m1"),
+    ]
 
 
 async def test_top_up_after_stop_is_ignored_until_restart():
@@ -902,8 +930,7 @@ async def test_top_up_isolates_a_candidate_whose_post_claim_step_fails():
     # d1 has attempt history, so its staleness check READS the clock
     # (the injected failure lands between d1's claim and task creation);
     # d2 never attempted -> no clock read before its create_task.
-    reg.set_health("http://d1.invalid:1", CandidateHealth(
-        last_attempt=900.0))
+    reg.set_health("http://d1.invalid:1", CandidateHealth(last_attempt=900.0))
     fetch = _GatedFetch()
     sched = _scheduler(reg, fetch, stale=60.0, clock=clock)
     await sched.top_up(reg.select_candidates("qwen4-x", {}))
@@ -915,8 +942,7 @@ async def test_top_up_isolates_a_candidate_whose_post_claim_step_fails():
     assert fetch.calls == ["http://d2.invalid:2"]  # d2 still probed
 
 
-async def test_top_up_candidate_failure_warning_names_the_destination_id(
-        caplog):
+async def test_top_up_candidate_failure_warning_names_the_destination_id(caplog):
     # The failure warning must name the candidate by its destination
     # id, never the raw host:port topology value: the live candidate
     # view deliberately renders no base_url, and this warning is the
@@ -933,18 +959,19 @@ async def test_top_up_candidate_failure_warning_names_the_destination_id(
     # d1 has attempt history, so its staleness check READS the clock:
     # the injected failure lands between d1's in-flight claim and its
     # task handoff - exactly the window this warning covers.
-    reg.set_health("http://d1.invalid:1", CandidateHealth(
-        last_attempt=900.0))
+    reg.set_health("http://d1.invalid:1", CandidateHealth(last_attempt=900.0))
     fetch = _GatedFetch()
     sched = _scheduler(reg, fetch, stale=60.0, clock=clock)
     caplog.set_level(logging.WARNING)
     await sched.top_up(reg.select_candidates("qwen4-x", {}))
     fetch.gate.set()
     await _settle_top_ups(sched)
-    records = [r for r in caplog.records
-               if r.name == "reallms_gateway.gateway.probe"
-               and r.getMessage().startswith(
-                   "request top-up candidate failed")]
+    records = [
+        r
+        for r in caplog.records
+        if r.name == "reallms_gateway.gateway.probe"
+        and r.getMessage().startswith("request top-up candidate failed")
+    ]
     assert len(records) == 1
     message = records[0].getMessage()
     # exact tail check: "d1" is a substring of "d1.invalid:1", so a
@@ -963,8 +990,9 @@ async def test_stop_cancels_inflight_top_up_tasks_no_leaks():
     await sched.top_up(reg.select_candidates("qwen4-x", {}))
     await fetch.started.wait()
     await sched.stop()
-    leaked = {task for task in asyncio.all_tasks()
-              if task is not asyncio.current_task()}
+    leaked = {
+        task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+    }
     assert not leaked
     assert sched._inflight == set()  # finally released the claims
 
@@ -976,39 +1004,52 @@ def test_promote_served_dead_to_alive_preserving_hints():
     # a completed (2xx) request proves the serving candidate alive:
     # state flips, last_seen = clock, capability hints + attempt
     # history preserved; the candidate re-enters the selection order.
-    reg = DestinationRegistry([
-        Destination(id="hi", base_url="http://hi.invalid:1", priority=0),
-        Destination(id="lo", base_url="http://lo.invalid:1", priority=1),
-    ])
+    reg = DestinationRegistry(
+        [
+            Destination(id="hi", base_url="http://hi.invalid:1", priority=0),
+            Destination(id="lo", base_url="http://lo.invalid:1", priority=1),
+        ]
+    )
     for dest_id in ("hi", "lo"):
-        reg.update_models(f"http://{dest_id}.invalid:1",
-                          {"qwen4-x": {}})
+        reg.update_models(f"http://{dest_id}.invalid:1", {"qwen4-x": {}})
     dead = reg.candidates()[0]
-    reg.set_health("http://hi.invalid:1", CandidateHealth(
-        state=HEALTH_DEAD, last_seen=5.0, last_attempt=5.0,
-        context=4096, thinking=True))
+    reg.set_health(
+        "http://hi.invalid:1",
+        CandidateHealth(
+            state=HEALTH_DEAD,
+            last_seen=5.0,
+            last_attempt=5.0,
+            context=4096,
+            thinking=True,
+        ),
+    )
     assert is_demoted(reg, "http://hi.invalid:1")
-    assert [c.destination.id for c in
-            reg.select_candidates("qwen4-x", {})] == ["lo", "hi"]
+    assert [c.destination.id for c in reg.select_candidates("qwen4-x", {})] == [
+        "lo",
+        "hi",
+    ]
     promote_served(reg, dead, clock=lambda: 123.0)
     health = reg.health("http://hi.invalid:1")
     assert health.state == HEALTH_ALIVE
     assert health.last_seen == 123.0
     assert health.last_attempt == 5.0  # attempt history preserved
-    assert health.context == 4096      # capability hints preserved
+    assert health.context == 4096  # capability hints preserved
     assert health.thinking is True
     assert not is_demoted(reg, "http://hi.invalid:1")
     # re-enters the selection order (no longer demoted)
-    assert [c.destination.id for c in
-            reg.select_candidates("qwen4-x", {})] == ["hi", "lo"]
+    assert [c.destination.id for c in reg.select_candidates("qwen4-x", {})] == [
+        "hi",
+        "lo",
+    ]
 
 
 def test_promote_served_already_alive_is_no_registry_write():
     # hot path: an already-alive candidate gets NO registry write.
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
-    reg.set_health("http://d.invalid:1", CandidateHealth(
-        state=HEALTH_ALIVE, last_seen=1.0, last_attempt=1.0))
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
+    reg.set_health(
+        "http://d.invalid:1",
+        CandidateHealth(state=HEALTH_ALIVE, last_seen=1.0, last_attempt=1.0),
+    )
     before = reg.health("http://d.invalid:1")
     promote_served(reg, reg.candidates()[0], clock=lambda: 999.0)
     assert reg.health("http://d.invalid:1") is before  # untouched record
@@ -1017,8 +1058,7 @@ def test_promote_served_already_alive_is_no_registry_write():
 def test_promote_served_unknown_to_alive():
     # unknown (never probed / probe-ignoring) is also promotable: a
     # successfully served request is direct liveness evidence.
-    reg = DestinationRegistry(
-        [Destination(id="d", base_url="http://d.invalid:1")])
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     promote_served(reg, reg.candidates()[0], clock=lambda: 7.0)
     health = reg.health("http://d.invalid:1")
     assert health.state == HEALTH_ALIVE

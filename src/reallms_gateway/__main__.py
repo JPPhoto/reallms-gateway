@@ -33,22 +33,22 @@ def _candidates_by_model(registry, groups, live_health=False):
     from reallms_gateway.gateway.disclosure import CandidateSummary
     from reallms_gateway.gateway.mapping import append_presented
 
-    presented_order: list[str] = []
-    for candidate in registry.candidates():
-        append_presented(presented_order, candidate.models, groups)
-    candidates_by_model: dict[str, tuple[CandidateSummary, ...]] = {}
-    for presented in presented_order:
-        summaries = []
-        for candidate in registry.select_candidates(presented, groups):
-            summaries.append(CandidateSummary(
-                source=candidate.source,
-                # Uniform provenance - all candidates are destinations.
-                provenance="declared",
-                priority=candidate.destination.priority,
-                health=(registry.health(candidate.base_url).state
-                        if live_health else "unknown")))
-        candidates_by_model[presented] = tuple(summaries)
-    return candidates_by_model
+    names: list[str] = []
+    for item in registry.candidates():
+        append_presented(names, item.models, groups)
+    result = {}
+    for name in names:
+        rows = registry.select_candidates(name, groups)
+        result[name] = tuple(
+            CandidateSummary(
+                item.source,
+                "declared",
+                item.destination.priority,
+                registry.health(item.base_url).state if live_health else "unknown",
+            )
+            for item in rows
+        )
+    return result
 
 
 def _disclosure_inputs(config, registry):
@@ -58,22 +58,19 @@ def _disclosure_inputs(config, registry):
     :func:`_candidates_by_model` (startup view: never probed)."""
     from reallms_gateway.gateway.disclosure import DisclosureInputs
 
-    groups = config.model_groups
     return DisclosureInputs(
-        model_groups=groups,
-        candidates_by_model=_candidates_by_model(registry, groups),
-        probe_timeout_seconds=config.gateway_probe_timeout_seconds,
-        heartbeat_interval_seconds=config.gateway_heartbeat_interval_seconds,
-        stale_after_seconds=config.gateway_stale_after_seconds,
-        degradation_policy=config.gateway_degradation_policy,
-        global_key_configured=config.gateway_upstream_api_key is not None,
-        override_models=tuple(config.gateway_model_keys),
-        # Selection strategy: strategy NAMES only - sanitized by
-        # construction (config parse validated both knobs).
-        selection_policy=config.gateway_selection_policy,
-        selection_policy_overrides=(
-            config.gateway_selection_policy_overrides),
-        host_check=config.gateway_host_check)
+        config.model_groups,
+        _candidates_by_model(registry, config.model_groups),
+        config.gateway_probe_timeout_seconds,
+        config.gateway_heartbeat_interval_seconds,
+        config.gateway_stale_after_seconds,
+        config.gateway_degradation_policy,
+        config.gateway_upstream_api_key is not None,
+        tuple(config.gateway_model_keys),
+        config.gateway_selection_policy,
+        config.gateway_selection_policy_overrides,
+        config.gateway_host_check,
+    )
 
 
 def _selection_policies(config):
@@ -88,28 +85,33 @@ def _selection_policies(config):
     knobs (fail-fast)."""
     from reallms_gateway.gateway.policy import build_selection_policy
 
-    global_name = config.gateway_selection_policy
-    overrides = config.gateway_selection_policy_overrides
-    names = dict.fromkeys([*config.model_groups, *overrides])
-    policies = {name: build_selection_policy(
-        overrides.get(name, global_name)) for name in names}
-    return build_selection_policy(global_name), policies
+    default = config.gateway_selection_policy
+    by_model = dict.fromkeys(
+        (*config.model_groups, *config.gateway_selection_policy_overrides)
+    )
+    overrides = {
+        name: build_selection_policy(
+            config.gateway_selection_policy_overrides.get(name, default)
+        )
+        for name in by_model
+    }
+    return build_selection_policy(default), overrides
 
 
-def _label_presented(label: str | None, groups) -> frozenset:
-    """Inverse of the scheduler's ``_model_set_label`` (the sole
-    producer of model-set event labels): the presented names of the
-    OLD model set, so a model-set change reports a presented-view
-    consequence only when one exists. Model ids containing ", " would
-    confuse the label itself - bounded by the label format."""
+def _label_presented(label, groups):
+    """Inverse of the scheduler's model-set label (the sole producer of
+    model-set event labels): the presented names of the OLD model set,
+    so a model-set change reports a presented-view consequence only
+    when one exists. Model ids containing ", " would confuse the label
+    itself - bounded by the label format."""
     if not label or label == "(empty)":
         return frozenset()
     from reallms_gateway.gateway.mapping import map_model
-    return frozenset(map_model(model_id, groups)
-                     for model_id in label.split(", "))
+
+    return frozenset(map_model(value, groups) for value in label.split(", "))
 
 
-def _view_consequence(registry, groups, event) -> str | None:
+def _view_consequence(registry, groups, event):
     """Presented-view consequence for one event: the presented models
     the event's candidate CURRENTLY serves (model-group mapping over
     its current known model set). None = nothing to report: no such
@@ -117,61 +119,78 @@ def _view_consequence(registry, groups, event) -> str | None:
     - the presented view did not change."""
     from reallms_gateway.gateway.mapping import map_model
 
-    candidate = next((c for c in registry.candidates()
-                      if c.source == event.target), None)
+    candidate = next(
+        (x for x in registry.candidates() if x.source == event.target), None
+    )
     if candidate is None:
         return None
-    presented = sorted({map_model(model_id, groups)
-                        for model_id in candidate.models})
-    if not presented:
+    names = sorted({map_model(model, groups) for model in candidate.models})
+    if not names:
         return None
-    if event.kind == "model_set_change" \
-            and set(presented) == _label_presented(event.old_state,
-                                                    groups):
+    if event.kind == "model_set_change" and set(names) == _label_presented(
+        event.old_state, groups
+    ):
         return None  # model set changed, presented view did not
-    return ", ".join(presented) + f" served by {event.target}"
+    return ", ".join(names) + f" served by {event.target}"
 
 
-def _delta_moves_view(registry, groups, event) -> bool:
+def _delta_moves_view(registry, groups, event):
     """Gate: True when the event's capability delta actually moves the
     presented view's capability fields - MIN-window context or
     ANY-truthy thinking (capability_metadata semantics) - for some
     presented model the candidate serves in either world. The OLD
     world is reconstructed exactly from the delta's recorded previous
     model set (``old_models``); every other candidate's contribution
-    is unchanged (one candidate is probed per round)."""
+    is unchanged (one candidate is probed per round). No delta carried
+    -> False."""
     from reallms_gateway.gateway.mapping import map_model
     from reallms_gateway.gateway.probe import capability_metadata
 
     delta = event.capability_delta
-    target = event.target
-
-    def filtered(models, presented):
-        return {model_id: hints for model_id, hints in models.items()
-                if map_model(model_id, groups) == presented}
-
+    if delta is None:
+        return False
     current = registry.candidates()
-    target_models = next((c.models for c in current
-                          if c.source == target), {})
-    old_served = {map_model(m, groups) for m in delta.old_models}
-    new_served = {map_model(m, groups) for m in target_models}
-    for presented in sorted(old_served | new_served):
-        serving = [c for c in current if filtered(c.models, presented)]
+    target = next((item for item in current if item.source == event.target), None)
+    new_models = target.models if target else {}
+    old_names = {map_model(name, groups) for name in delta.old_models}
+    new_names = {map_model(name, groups) for name in new_models}
+
+    def subset(models, name):
+        return {
+            model: hints
+            for model, hints in models.items()
+            if map_model(model, groups) == name
+        }
+
+    for name in old_names | new_names:
+        others = [subset(c.models, name) for c in current if c.source != event.target]
         # old world: the event candidate contributes its recorded
-        # previous set iff it served `presented` then; everyone else
+        # previous set iff it served `name` then; everyone else
         # contributes their unchanged current set
-        old_sets = ([filtered(delta.old_models, presented)]
-                    if presented in old_served else [])
-        old_sets += [filtered(c.models, presented) for c in serving
-                     if c.source != target]
-        if capability_metadata(old_sets) != \
-                capability_metadata([filtered(c.models, presented)
-                                     for c in serving]):
+        before = (
+            [subset(delta.old_models, name)] if name in old_names else []
+        ) + others
+        after = [subset(c.models, name) for c in current]
+        if capability_metadata(before) != capability_metadata(after):
             return True
     return False
 
 
-def _availability_sink(registry, groups, *, views: bool = True):
+def _log_availability_event(event):
+    """Availability event sink: render one availability line and log
+    it when a line is warranted (None = no ACTUAL change -> silence,
+    anti-spam). Returns True when a line was logged. Sanitized by
+    construction: names only, never key material."""
+    from reallms_gateway.gateway.disclosure import render_availability_change
+
+    line = render_availability_change(event)
+    if line is None:
+        return False
+    logging.getLogger(__name__).info(line)
+    return True
+
+
+def _availability_sink(registry, groups, *, views=True):
     """Availability event sink factory: enriches each event with its
     presented-view consequence when the event carries none, keeps a
     carried capability delta ONLY when it moves the presented view
@@ -184,40 +203,28 @@ def _availability_sink(registry, groups, *, views: bool = True):
     consequences and capability clauses carry model names and numbers
     only."""
 
-    def sink(event) -> None:
+    def emit(event):
         if event.consequence is None:
             consequence = _view_consequence(registry, groups, event)
-            if consequence is not None:
+            if consequence:
                 event = replace(event, consequence=consequence)
-        if event.capability_delta is not None \
-                and not _delta_moves_view(registry, groups, event):
+        if event.capability_delta is not None and not _delta_moves_view(
+            registry, groups, event
+        ):
             event = replace(event, capability_delta=None)
         if _log_availability_event(event) and views:
             # ACTUAL change logged: refresh the candidate view with
             # each candidate's CURRENT health. The anti-spam gate IS
             # the availability line: no line, no view.
-            from reallms_gateway.gateway.disclosure import \
-                render_candidate_view
+            from reallms_gateway.gateway.disclosure import render_candidate_view
+
             logging.getLogger(__name__).info(
                 render_candidate_view(
-                    _candidates_by_model(registry, groups,
-                                         live_health=True)))
+                    _candidates_by_model(registry, groups, live_health=True)
+                )
+            )
 
-    return sink
-
-
-def _log_availability_event(event) -> bool:
-    """Availability event sink: render one availability line and log
-    it when a line is warranted (None = no ACTUAL change -> silence,
-    anti-spam). Returns True when a line was logged. Sanitized by
-    construction: names only, never key material."""
-    from reallms_gateway.gateway.disclosure import \
-        render_availability_change
-    line = render_availability_change(event)
-    if line is None:
-        return False
-    logging.getLogger(__name__).info(line)
-    return True
+    return emit
 
 
 def _build_gateway_state(config):
@@ -230,28 +237,30 @@ def _build_gateway_state(config):
     ``scheduler_started`` flag. Strategy instances are REBUILT per
     call: round-robin rotation state resets on reload (limitation of
     per-name state isolation)."""
-    from reallms_gateway.gateway import probe as probe_module
+    from reallms_gateway.gateway.probe import ProbeScheduler
     from reallms_gateway.gateway.registry import DestinationRegistry
     from reallms_gateway.gateway.state import GatewayState
 
     registry = DestinationRegistry(config.destinations.values())
-    selection_policy, policy_overrides = _selection_policies(config)
-    scheduler = probe_module.ProbeScheduler(
+    default, overrides = _selection_policies(config)
+    scheduler = ProbeScheduler(
         registry,
         probe_timeout_seconds=config.gateway_probe_timeout_seconds,
         heartbeat_interval_seconds=config.gateway_heartbeat_interval_seconds,
         stale_after_seconds=config.gateway_stale_after_seconds,
-        on_event=_availability_sink(registry, config.model_groups))
+        on_event=_availability_sink(registry, config.model_groups),
+    )
     return GatewayState(
-        registry=registry,
-        groups=dict(config.model_groups),
-        degradation_policy=config.gateway_degradation_policy,
-        global_api_key=config.gateway_upstream_api_key,
-        model_keys=dict(config.gateway_model_keys),
-        selection_policy=selection_policy,
-        selection_policy_overrides=policy_overrides,
-        host_check=config.gateway_host_check,
-        scheduler=scheduler)
+        registry,
+        dict(config.model_groups),
+        config.gateway_degradation_policy,
+        config.gateway_upstream_api_key,
+        dict(config.gateway_model_keys),
+        default,
+        overrides,
+        config.gateway_host_check,
+        scheduler,
+    )
 
 
 def _assemble(config_path):
@@ -273,34 +282,35 @@ def _make_sighup_handler(state, config_path):
     (fail-safe choice): each signal chains its reload after the
     previous one, so reloads never overlap and none is lost (a failed
     predecessor never blocks the queue)."""
-    chain: list = []  # the latest reload task (serialization anchor)
+    chain: list[
+        asyncio.Task[None]
+    ] = []  # the latest reload task (serialization anchor)
     log = logging.getLogger(__name__)
 
-    def handler() -> None:
+    def schedule():
         loop = asyncio.get_running_loop()
         previous = chain[-1] if chain else None
 
-        async def _serialized_reload() -> None:
+        async def reload_serially():
             if previous is not None:
-                try:
+                try:  # noqa: SIM105 -- intentional: a failed predecessor must not block the queue
                     await previous
-                except Exception:
+                except Exception:  # noqa: S110, BLE001 -- intentional: the comment below states the rationale
                     pass  # a failed predecessor must not block the queue
             try:
                 await _reload_gateway(state, config_path)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- fail-safe: any reload failure keeps the old state serving
                 # Retrieve + log the failure NOW (not at GC) so the
                 # LAST chained task's exception is never left
                 # unretrieved; also covers post-swap disclosure /
                 # availability-line failures (the swap stands, serving
                 # unaffected). Type name + message only - never key
                 # material.
-                log.error("config reload task failed (%s: %s)",
-                          type(exc).__name__, exc)
+                log.error("config reload task failed (%s: %s)", type(exc).__name__, exc)
 
-        chain[:] = [loop.create_task(_serialized_reload())]
+        chain[:] = [loop.create_task(reload_serially())]
 
-    return handler
+    return schedule
 
 
 async def _reload_gateway(state, config_path) -> bool:
@@ -329,54 +339,57 @@ async def _reload_gateway(state, config_path) -> bool:
     happened, False on fail-safe retention."""
     from reallms_gateway.config import ConfigError
     from reallms_gateway.gateway.disclosure import (
-        AvailabilityEvent, render_startup_policy)
+        AvailabilityEvent,
+        render_candidate_view,
+        render_startup_policy,
+    )
+    from reallms_gateway.gateway.registry import RegistryError
 
     log = logging.getLogger(__name__)
     try:
-        new_state, config = _assemble(config_path)
-    except ConfigError as exc:
+        replacement, config = _assemble(config_path)
+    except (ConfigError, RegistryError) as exc:
         # fail-safe: the message names the offending file (config or
         # key file) - sanitized by construction.
-        log.error("config reload aborted (%s); keeping the old state",
-                  exc)
+        log.error("config reload aborted (%s); keeping the old state", exc)
         return False
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- fail-safe: any build failure keeps the old state serving
         # any other build failure: the OLD state keeps serving.
-        log.error("config reload aborted (%s: %s); keeping the old "
-                  "state", type(exc).__name__, exc)
+        log.error(
+            "config reload aborted (%s: %s); keeping the old state",
+            type(exc).__name__,
+            exc,
+        )
         return False
-
-    old_state = state.current
+    old = state.current
     was_started = state.scheduler_started
     # Atomic swap: ONE assignment, no await around it - the request
     # path never observes a half-swapped state; requests in flight
     # keep their admitted snapshots and complete on the old state.
-    state.current = new_state
+    state.current = replacement
     # The build COMMITTED: the new config's log level takes effect
-    # (an aborted reload returned above and never touched it).
+    # (an aborted reload returned above and never touched it); keep the
+    # holder current for the serve-time gate consumers.
     _apply_log_level(config.gateway_log_level)
-    # keep the holder current for the serve-time gate consumers
     state.log_level = config.gateway_log_level
     # The build COMMITTED - release the OLD scheduler now
     # (task-leak-free). An aborted reload never reaches here: the
     # fail-safe row keeps the old scheduler running (the old state
     # keeps serving WITH probing). The stop is AFTER the swap so the
     # no-await region (build-complete -> swap) stays intact.
-    if was_started and old_state.scheduler is not None:
-        await old_state.scheduler.stop()
+    if was_started and old.scheduler is not None:
+        await old.scheduler.stop()
         state.scheduler_started = False
     # Skip the start when shutdown began while this reload was in
     # flight (its local was_started is stale - probe tasks must not
     # spawn post-shutdown); the swap above stays harmless.
-    if was_started and new_state.scheduler is not None \
-            and not state.shutting_down:
-        new_state.scheduler.start()
+    if was_started and replacement.scheduler is not None and not state.shutting_down:
+        replacement.scheduler.start()
         state.scheduler_started = True
 
     # Re-disclosure: the same sanitized renderer, one-line prefix.
     print("config reloaded")
-    print(render_startup_policy(_disclosure_inputs(
-        config, new_state.registry)))
+    print(render_startup_policy(_disclosure_inputs(config, replacement.registry)))
 
     # One line per ADDED/REMOVED declared destination through a sink
     # bound to the NEW registry + groups (the consequence enrichment
@@ -388,22 +401,22 @@ async def _reload_gateway(state, config_path) -> bool:
     # exactly once after the loop - one dump per committed reload
     # (health as of the swap: unknown until the new scheduler's first
     # round).
-    from reallms_gateway.gateway.disclosure import render_candidate_view
-    sink = _availability_sink(new_state.registry, new_state.groups,
-                              views=False)
-    old_ids = {dest.id for dest in old_state.registry.destinations}
-    new_ids = {dest.id for dest in new_state.registry.destinations}
-    for dest in old_state.registry.destinations:
-        if dest.id not in new_ids:
-            sink(AvailabilityEvent(target=dest.id, kind="removed",
-                                   old_state=None, new_state="removed"))
-    for dest in new_state.registry.destinations:
-        if dest.id not in old_ids:
-            sink(AvailabilityEvent(target=dest.id, kind="registered",
-                                   old_state=None, new_state="registered"))
-    logging.getLogger(__name__).info(
-        render_candidate_view(_candidates_by_model(
-            new_state.registry, new_state.groups, live_health=True)))
+    sink = _availability_sink(replacement.registry, replacement.groups, views=False)
+    old_ids = {item.id for item in old.registry.destinations}
+    new_ids = {item.id for item in replacement.registry.destinations}
+    for item in old.registry.destinations:
+        if item.id not in new_ids:
+            sink(AvailabilityEvent(item.id, "removed", None, "removed"))
+    for item in replacement.registry.destinations:
+        if item.id not in old_ids:
+            sink(AvailabilityEvent(item.id, "registered", None, "registered"))
+    log.info(
+        render_candidate_view(
+            _candidates_by_model(
+                replacement.registry, replacement.groups, live_health=True
+            )
+        )
+    )
     return True
 
 
@@ -418,11 +431,10 @@ def _toml_basic_string(value: str) -> str:
     characters / quote / backslash (all TOML-valid ``\\uXXXX`` forms),
     and DEL patched to ``\\u007f`` (tomllib rejects a raw 0x7F byte
     and ensure_ascii=False would leave it raw)."""
-    return json.dumps(value, ensure_ascii=False) \
-        .replace("\x7f", "\\u007f")
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def _bake_config(config_path: str, opencode_paths: list[str]) -> int:
+def _bake_config(config_path: str, opencode_paths: list[str]) -> int:  # noqa: PLR0912, PLR0915 -- the branches ARE the failure-mode matrix; splitting risks behavior change
     """Bake-and-exit: merge the opencode files into the config file ON
     DISK and exit WITHOUT serving.
 
@@ -443,78 +455,78 @@ def _bake_config(config_path: str, opencode_paths: list[str]) -> int:
     uvicorn NEVER starts in bake mode."""
     from reallms_gateway.config import ConfigError, load_config
     from reallms_gateway.gateway.opencode import (
-        ingest_opencode_configs, merge_providers)
+        ingest_opencode_configs,
+        merge_providers,
+    )
     from reallms_gateway.gateway.registry import provider_origin
 
     config = load_config(config_path)
-    ingest = ingest_opencode_configs(list(opencode_paths))
-    merged = merge_providers(config.destinations.values(), ingest)
-
+    providers = ingest_opencode_configs(opencode_paths)
+    result = merge_providers(config.destinations.values(), providers)
     # Classify every provider WITH a base URL (merge order): the
     # merge-created destinations own the appended blocks, and each
     # block's model list unions every provider mapping to that origin
-    # (first-seen order, deduped).
-    # Anchored providers (declared or merge-created origin match) are
-    # reported only; collision drops are reported by the merge result.
-    merged_ids_by_origin = {dest.base_url: dest.id
-                            for dest in merged.destinations}
-    declared_ids_by_origin = {dest.base_url: dest.id
-                              for dest in config.destinations.values()}
-    dropped = set(merged.dropped)
-    models_by_dest: dict[str, list[str]] = {}
-    anchored: list[tuple[str, str]] = []
-    for name, entry in ingest.items():
-        url = entry.get("base_url")
+    # (first-seen order, deduped). Anchored providers (declared or
+    # merge-created origin match) are reported only; collision drops
+    # are reported by the merge result.
+    added_by_origin = {d.base_url: d.id for d in result.destinations}
+    declared_by_origin = {d.base_url: d.id for d in config.destinations.values()}
+    dropped = set(result.dropped)
+    models_by_id: dict[str, list[str]] = {}
+    anchored = []
+    for name, info in providers.items():
+        url = info.get("base_url")
         if url is None or name in dropped:
             continue
         origin = provider_origin(name, url)
-        dest_id = merged_ids_by_origin.get(origin)
-        if dest_id is None:
-            if origin in declared_ids_by_origin:
-                anchored.append((name, declared_ids_by_origin[origin]))
+        destination_id = added_by_origin.get(origin)
+        if destination_id is None:
+            if origin in declared_by_origin:
+                anchored.append((name, declared_by_origin[origin]))
             continue
-        models = models_by_dest.setdefault(dest_id, [])
-        for model_id in entry.get("models", {}):
-            if model_id not in models:
-                models.append(model_id)
-        if name not in merged.merged_ids:
+        models = models_by_id.setdefault(destination_id, [])
+        for model in info.get("models", {}):
+            if model not in models:
+                models.append(model)
+        if name not in result.merged_ids:
             # anchored to a merge-created destination (not its creator)
-            anchored.append((name, dest_id))
-
+            anchored.append((name, destination_id))
     # Appended blocks in merge order: base_url + seeded models only
     # (the serialized strings are valid TOML basic strings - ids/URLs/
     # model names never break the baked file).
-    merged_origins = {dest.id: dest.base_url for dest in merged.destinations}
-    blocks: list[str] = []
-    for dest_id in merged.merged_ids:
-        models = models_by_dest.get(dest_id, [])
+    url_by_id = {d.id: d.base_url for d in result.destinations}
+    blocks = []
+    for identity in result.merged_ids:
+        model_list = ", ".join(
+            _toml_basic_string(m) for m in models_by_id.get(identity, [])
+        )
         blocks.append(
-            f'[gateway.destinations.{_toml_basic_string(dest_id)}]\n'
-            f'base_url = {_toml_basic_string(merged_origins[dest_id])}\n'
-            f'models = [{", ".join(_toml_basic_string(m) for m in models)}]\n')
+            f"[gateway.destinations.{_toml_basic_string(identity)}]\n"
+            f"base_url = {_toml_basic_string(url_by_id[identity])}\n"
+            f"models = [{model_list}]\n"
+        )
 
     # Summary: appended ids + model counts, anchored pairs, dropped
     # names + warnings (names and origins only - sanitized by
     # construction).
-    lines = [f"bake: {len(opencode_paths)} opencode file(s) -> "
-             f"{config_path}"]
+    lines = [f"bake: {len(opencode_paths)} opencode file(s) -> {config_path}"]
     if blocks:
         lines.append(f"appended {_plural(len(blocks), 'destination')}:")
-        for dest_id in merged.merged_ids:
-            lines.append(f"  {dest_id}: "
-                         f"{_plural(len(models_by_dest.get(dest_id, ())), 'model')}")
+        for identity in result.merged_ids:
+            lines.append(
+                f"  {identity}: {_plural(len(models_by_id.get(identity, ())), 'model')}"
+            )
     if anchored:
         lines.append(
-            f"anchored {_plural(len(anchored), 'provider')} to an "
-            "existing destination:")
-        lines.extend(f"  {name} -> {dest_id}" for name, dest_id in anchored)
-    if merged.dropped:
-        lines.append("dropped "
-                     f"{_plural(len(merged.dropped), 'provider')} "
-                     "(name collision; gateway config wins): "
-                     + ", ".join(merged.dropped))
-    for warning in merged.warnings:
-        lines.append(f"warning: {warning}")
+            f"anchored {_plural(len(anchored), 'provider')} to an existing destination:"
+        )
+        lines.extend(f"  {name} -> {identity}" for name, identity in anchored)
+    if result.dropped:
+        lines.append(
+            f"dropped {_plural(len(result.dropped), 'provider')} (name collision; gateway config wins): "
+            + ", ".join(result.dropped)
+        )
+    lines.extend(f"warning: {warning}" for warning in result.warnings)
     if not blocks:
         lines.append("nothing to append; configuration file unchanged")
 
@@ -532,16 +544,19 @@ def _bake_config(config_path: str, opencode_paths: list[str]) -> int:
     path = Path(config_path).resolve()
     original = path.read_bytes()
     if blocks:
-        append_text = "\n".join(blocks)
+        appended = "\n".join(blocks)
         if original:
-            lead = "" if original.endswith(b"\n") else "\n"
-            append_text = lead + "\n" + append_text
-        handle = tempfile.NamedTemporaryFile(
-            mode="wb", dir=path.parent, prefix=f".{path.name}.",
-            suffix=".tmp", delete=False)
+            appended = ("" if original.endswith(b"\n") else "\n") + "\n" + appended
+        handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 -- delete=False file with a manual lifecycle: it must close BEFORE os.replace
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        )
         try:
             with handle:
-                handle.write(original + append_text.encode("utf-8"))
+                handle.write(original + appended.encode("utf-8"))
             # The temp file is created 0600 and os.replace carries that
             # mode onto the config - restore the original file's mode
             # so a bake never changes who can read it.
@@ -557,11 +572,11 @@ def _bake_config(config_path: str, opencode_paths: list[str]) -> int:
                 load_config(handle.name)
             except ConfigError as exc:
                 raise ConfigError(
-                    f"the baked configuration does not load; refusing "
-                    f"to replace {config_path}: {exc}") from None
+                    f"the baked configuration does not load; refusing to replace {config_path}: {exc}"
+                ) from None
             os.replace(handle.name, path)
         except (OSError, ConfigError):
-            try:
+            try:  # noqa: SIM105 -- best-effort cleanup; the refusal propagates
                 os.unlink(handle.name)
             except OSError:
                 pass  # best-effort cleanup; the refusal propagates
@@ -585,39 +600,38 @@ def _apply_log_level(level: str) -> None:
     uvicorn.access / uvicorn.asgi at the raw knob AFTER this ran; the
     app lifespan re-applies the access gate there, and the httpx gate
     survives serve time (httpx is not a uvicorn logger)."""
-    logging.getLogger().setLevel(level)
     # per-request families: the rule lives in ONE place
     # (state.per_request_log_level) - both the assembly and the app
     # lifespan call it, so serve-time and reload cannot diverge
     from reallms_gateway.gateway.state import per_request_log_level
-    per_request = per_request_log_level(level)
-    logging.getLogger("httpx").setLevel(per_request)
+
+    logging.getLogger().setLevel(level)
+    request_level = per_request_log_level(level)
+    logging.getLogger("httpx").setLevel(request_level)
     for name in ("uvicorn", "uvicorn.error", "uvicorn.asgi"):
         logging.getLogger(name).setLevel(level)
-    logging.getLogger("uvicorn.access").setLevel(per_request)
+    logging.getLogger("uvicorn.access").setLevel(request_level)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="reallms-gateway",
-        description="OpenAI-compatible gateway for multiple LLM backends "
-                    "with policy-based selection and failover")
-    parser.add_argument("--config", default="config.toml",
-                        help="path to the TOML configuration file")
-    parser.add_argument("--merge-opencode-config", action="append",
-                        default=None, metavar="FILE",
-                        help="opencode config json/jsonc file "
-                             "(repeatable; BAKE-AND-EXIT: merges the "
-                             "file's providers into the --config file "
-                             "on disk and exits without serving; files "
-                             "merge in launch order, later files "
-                             "override earlier per provider/model)")
+        description="OpenAI-compatible gateway for multiple LLM backends with policy-based selection and failover",
+    )
+    parser.add_argument(
+        "--config", default="config.toml", help="path to the TOML configuration file"
+    )
+    parser.add_argument(
+        "--merge-opencode-config",
+        action="append",
+        default=None,
+        metavar="FILE",
+        help="opencode config json/jsonc file (repeatable; BAKE-AND-EXIT: merges the file's providers into the --config file on disk and exits without serving; files merge in launch order, later files override earlier per provider/model)",
+    )
     args = parser.parse_args(argv)
-
     logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
     from reallms_gateway.config import ConfigError
     from reallms_gateway.gateway.registry import RegistryError
 
@@ -633,7 +647,6 @@ def main(argv: list[str] | None = None) -> int:
         except (ConfigError, RegistryError, OSError) as exc:
             print(f"configuration error: {exc}", file=sys.stderr)
             return 2
-
     # SERVE mode: ONE assembly - load config, build the state. The
     # full fail-fast error family surfaces here: ConfigError
     # (config/key files) and RegistryError (the assembly path's
@@ -646,11 +659,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, RegistryError) as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
-
     # The config knob owns the effective verbosity from here on
     # (default INFO keeps the startup verbosity).
     _apply_log_level(config.gateway_log_level)
-
     # Gateway assembly + live reload: the state holder is built ONCE
     # (build-then-swap; the reload machinery below rebuilds it on
     # SIGHUP). Single ASGI worker: uvicorn.run with an app object never
@@ -658,37 +669,33 @@ def main(argv: list[str] | None = None) -> int:
     from reallms_gateway.gateway.state import AppState
     from reallms_gateway.gateway.upstream import create_gateway_app
 
-    state = AppState(current=snapshot,
-                     log_level=config.gateway_log_level)
+    state = AppState(snapshot, log_level=config.gateway_log_level)
     # SIGHUP schedules the serialized reload on the serving loop (the
     # app lifespan registers the handler when supported; otherwise
     # config changes require a restart).
     state.on_sighup = _make_sighup_handler(state, args.config)
-
     # Startup disclosure ONCE (the POLICY, not health state;
     # sanitized by construction). The probe scheduler lives in the
     # state; the app lifespan starts/stops it on the serving event
     # loop (probes are asyncio tasks on that loop: first round
     # immediate, no task leaks).
-    from reallms_gateway.gateway.disclosure import \
-        render_startup_policy
+    from reallms_gateway.gateway.disclosure import render_startup_policy
 
-    print(render_startup_policy(_disclosure_inputs(
-        config, state.current.registry)))
+    print(render_startup_policy(_disclosure_inputs(config, state.current.registry)))
     app = create_gateway_app(
         state=state,
         connect_timeout_seconds=config.gateway_connect_timeout_seconds,
-        inference_read_timeout_seconds=(
-            config.gateway_inference_read_timeout_seconds),
+        inference_read_timeout_seconds=config.gateway_inference_read_timeout_seconds,
         # The body-size discipline carries the operator's configured
         # values - not the defaults.
         max_request_bytes=config.max_request_bytes,
-        body_read_timeout_seconds=config.body_read_timeout_seconds)
-
+        body_read_timeout_seconds=config.body_read_timeout_seconds,
+    )
     import uvicorn
 
-    uvicorn.run(app, host=config.host, port=config.port,
-                log_level=config.gateway_log_level)
+    uvicorn.run(
+        app, host=config.host, port=config.port, log_level=config.gateway_log_level
+    )
     return 0
 
 

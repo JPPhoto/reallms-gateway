@@ -32,15 +32,6 @@ import asyncio
 import json
 
 import httpx
-
-from reallms_gateway.gateway.registry import (
-    HEALTH_DEAD,
-    CandidateHealth,
-    Destination,
-    DestinationRegistry,
-)
-from reallms_gateway.gateway.upstream import create_gateway_app
-
 from gateway_stream_fakes import gated_stream_handler
 from test_gateway_probe import _FakeFetch, _scheduler
 from test_gateway_rewrite import _chat_response, _sse_response
@@ -53,6 +44,14 @@ from test_gateway_wiring import (
     _listed,
     _paired_registry,
 )
+
+from reallms_gateway.gateway.registry import (
+    HEALTH_DEAD,
+    CandidateHealth,
+    Destination,
+    DestinationRegistry,
+)
+from reallms_gateway.gateway.upstream import create_gateway_app
 
 
 def _all_keys(obj):
@@ -70,14 +69,18 @@ def _all_keys(obj):
 
 
 async def test_probe_refetch_chains_to_listed_view():
-    registry = DestinationRegistry(
-        [Destination(id="d1", base_url=DEST)])
-    registry.update_models(DEST, {
-        "Qwen4-A": {"context": 8192, "reasoning": True},
-        "Qwen4-M": {"context": 2048, "reasoning": False}})
+    registry = DestinationRegistry([Destination(id="d1", base_url=DEST)])
+    registry.update_models(
+        DEST,
+        {
+            "Qwen4-A": {"context": 8192, "reasoning": True},
+            "Qwen4-M": {"context": 2048, "reasoning": False},
+        },
+    )
     handler, contacted = _counting_handler()
-    app = create_gateway_app(registry, {"qwen4": "qwen4*"},
-                             transport=httpx.MockTransport(handler))
+    app = create_gateway_app(
+        registry, {"qwen4": "qwen4*"}, transport=httpx.MockTransport(handler)
+    )
     fetch = _FakeFetch(models=("Qwen4-A", "Qwen4-M"))
     sched = _scheduler(registry, fetch, timeout=1.0, interval=3600.0)
 
@@ -115,21 +118,30 @@ async def test_probe_refetch_chains_to_listed_view():
 
 
 async def test_chat_responses_carry_no_capability_fields():
-    providers = {"p1": {"base_url": f"{DEST}/v1",
-                        "models": {"Qwen4-35B-A3B": {
-                            "context": 8192, "reasoning": True}}}}
+    providers = {
+        "p1": {
+            "base_url": f"{DEST}/v1",
+            "models": {"Qwen4-35B-A3B": {"context": 8192, "reasoning": True}},
+        }
+    }
 
     def handler(request):
         body = json.loads(request.content)
         model = body.get("model")
         if body.get("stream"):
-            return _sse_response([
-                b'data: {"model": "' + model.encode()
-                + b'", "choices": [{"delta": {"content": "ok"}}]}\n\n',
-                b"data: [DONE]\n\n"])
+            return _sse_response(
+                [
+                    b'data: {"model": "'
+                    + model.encode()
+                    + b'", "choices": [{"delta": {"content": "ok"}}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            )
         return httpx.Response(
-            200, content=_chat_response(model),
-            headers={"content-type": "application/json"})
+            200,
+            content=_chat_response(model),
+            headers={"content-type": "application/json"},
+        )
 
     app = app_for(providers=providers, handler=handler)
     async with _client(app) as client:
@@ -149,14 +161,14 @@ async def test_chat_responses_carry_no_capability_fields():
         assert b"thinking" not in r.content
         # streaming: no capability field in any SSE chunk JSON either
         async with client.stream(
-                "POST", "/v1/chat/completions",
-                json=_chat(stream=True)) as r:
+            "POST", "/v1/chat/completions", json=_chat(stream=True)
+        ) as r:
             assert r.status_code == 200
             raw = b"".join([c async for c in r.aiter_bytes()])
         assert raw.endswith(b"data: [DONE]\n\n")
         for line in raw.split(b"\n"):
             if line.startswith(b"data: {"):
-                chunk = json.loads(line[len(b"data: "):])
+                chunk = json.loads(line[len(b"data: ") :])
                 assert chunk["model"] == "qwen4"  # model rewrite happened
                 keys = set(_all_keys(chunk))
                 assert "context_window" not in keys
@@ -169,29 +181,29 @@ async def test_chat_responses_carry_no_capability_fields():
 
 
 async def test_in_flight_stream_frozen_against_mid_call_change():
-    registry, providers = _paired_registry(
+    registry, _providers = _paired_registry(
         hints1={"context": 8192, "reasoning": True},
-        hints2={"context": 4096, "reasoning": False})
+        hints2={"context": 4096, "reasoning": False},
+    )
     chunks = [
-        b'data: {"model": "Qwen4-A", "choices": [{"delta": '
-        b'{"content": "Hel"}}]}\n\n',
-        b'data: {"model": "Qwen4-A", "choices": [{"delta": '
-        b'{"content": "lo"}}]}\n\n',
+        b'data: {"model": "Qwen4-A", "choices": [{"delta": {"content": "Hel"}}]}\n\n',
+        b'data: {"model": "Qwen4-A", "choices": [{"delta": {"content": "lo"}}]}\n\n',
         b"data: [DONE]\n\n",
     ]
     started, gate = asyncio.Event(), asyncio.Event()
-    handler, contacted = gated_stream_handler(chunks, started, gate,
-                                              "Qwen4-B")
+    handler, contacted = gated_stream_handler(chunks, started, gate, "Qwen4-B")
 
-    app = create_gateway_app(registry, {"qwen4": "qwen4*"},
-                             transport=httpx.MockTransport(handler))
+    app = create_gateway_app(
+        registry, {"qwen4": "qwen4*"}, transport=httpx.MockTransport(handler)
+    )
 
     async with _client(app) as client:
+
         async def collect() -> bytes:
             out: list[bytes] = []
             async with client.stream(
-                    "POST", "/v1/chat/completions",
-                    json=_chat(stream=True)) as r:
+                "POST", "/v1/chat/completions", json=_chat(stream=True)
+            ) as r:
                 assert r.status_code == 200
                 async for chunk in r.aiter_bytes():
                     out.append(chunk)
@@ -208,10 +220,9 @@ async def test_in_flight_stream_frozen_against_mid_call_change():
             # flight - the admitted candidate goes probed-down and its
             # known model set changes
             registry.set_health(
-                "http://d1.invalid:1",
-                CandidateHealth(state=HEALTH_DEAD, last_seen=9.0))
-            registry.update_models("http://d1.invalid:1",
-                                   {"Qwen4-Z": {}})
+                "http://d1.invalid:1", CandidateHealth(state=HEALTH_DEAD, last_seen=9.0)
+            )
+            registry.update_models("http://d1.invalid:1", {"Qwen4-Z": {}})
             gate.set()
             raw = await asyncio.wait_for(task, timeout=10.0)
         finally:
@@ -220,15 +231,20 @@ async def test_in_flight_stream_frozen_against_mid_call_change():
         # the in-flight stream COMPLETED FULLY on the admitted candidate:
         # every chunk, model rewritten back, byte-exact tail
         expected = (
-            b'data: ' + json.dumps(
-                {"model": "qwen4",
-                 "choices": [{"delta": {"content": "Hel"}}]},
-                ensure_ascii=False).encode() + b"\n\n"
-            + b'data: ' + json.dumps(
-                {"model": "qwen4",
-                 "choices": [{"delta": {"content": "lo"}}]},
-                ensure_ascii=False).encode() + b"\n\n"
-            + b"data: [DONE]\n\n")
+            b"data: "
+            + json.dumps(
+                {"model": "qwen4", "choices": [{"delta": {"content": "Hel"}}]},
+                ensure_ascii=False,
+            ).encode()
+            + b"\n\n"
+            + b"data: "
+            + json.dumps(
+                {"model": "qwen4", "choices": [{"delta": {"content": "lo"}}]},
+                ensure_ascii=False,
+            ).encode()
+            + b"\n\n"
+            + b"data: [DONE]\n\n"
+        )
         assert raw == expected
         assert raw.endswith(b"data: [DONE]\n\n")
         # the NEXT request reflects the new registry state: d1 is now
@@ -246,23 +262,27 @@ async def test_in_flight_stream_frozen_against_mid_call_change():
 
 
 async def test_shrunk_context_forwards_untruncated_and_relays_400():
-    registry, providers = _paired_registry(hints1={"context": 8192},
-                                            hints2={"context": 8192})
+    registry, _providers = _paired_registry(
+        hints1={"context": 8192}, hints2={"context": 8192}
+    )
     # probe-refetch simulation: the backend shrank its context window
-    registry.update_models("http://d1.invalid:1",
-                           {"Qwen4-A": {"context": 512}})
-    error_bytes = (b'{"error": {"message": "context length exceeded: '
-                   b'512", "type": "invalid_request_error", '
-                   b'"code": 400}}')
+    registry.update_models("http://d1.invalid:1", {"Qwen4-A": {"context": 512}})
+    error_bytes = (
+        b'{"error": {"message": "context length exceeded: '
+        b'512", "type": "invalid_request_error", '
+        b'"code": 400}}'
+    )
     received: list[tuple[str, bytes]] = []
 
     def handler(request):
         received.append((request.url.host, request.content))
-        return httpx.Response(400, content=error_bytes,
-                              headers={"content-type": "application/json"})
+        return httpx.Response(
+            400, content=error_bytes, headers={"content-type": "application/json"}
+        )
 
-    app = create_gateway_app(registry, {"qwen4": "qwen4*"},
-                             transport=httpx.MockTransport(handler))
+    app = create_gateway_app(
+        registry, {"qwen4": "qwen4*"}, transport=httpx.MockTransport(handler)
+    )
     prompt = "overlong prompt section. " * 400  # far beyond 512 tokens
     async with _client(app) as client:
         # the shrink is visible in the presented view (MIN window 512)
@@ -270,8 +290,8 @@ async def test_shrunk_context_forwards_untruncated_and_relays_400():
         assert listed["qwen4"]["context_window"] == 512
         r = await client.post(
             "/v1/chat/completions",
-            json=_chat("qwen4",
-                       messages=[{"role": "user", "content": prompt}]))
+            json=_chat("qwen4", messages=[{"role": "user", "content": prompt}]),
+        )
     # No truncation, no failover - the destination's authoritative
     # 400 relayed VERBATIM
     assert r.status_code == 400

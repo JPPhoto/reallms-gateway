@@ -6,6 +6,30 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    # Lint and type gates are platform-independent: one ubuntu run,
+    # not a matrix leg. Tools pinned for reproducibility (the dev
+    # extras carry lower bounds for contributors, not exact versions).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install lint/type tools
+        run: python -m pip install "ruff==0.17.8" "mypy==2.5.0"
+
+      - name: Ruff lint gate
+        run: python -m ruff check .
+
+      - name: Ruff format gate
+        run: python -m ruff format --check .
+
+      - name: Mypy type gate
+        run: python -m mypy
+
   test:
     # windows-latest: the startup path degrades gracefully without
     # SIGHUP; the platform-bound POSIX tests skip there.

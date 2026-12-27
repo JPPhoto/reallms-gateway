@@ -26,10 +26,25 @@ Fakes only - never a real backend.
 from __future__ import annotations
 
 import httpx
+from test_gateway_mapping import MINIMAL
+from test_gateway_mapping import write_config as write_base_config
+from test_gateway_selection_strategies import _candidate
+from test_gateway_wiring import (
+    _chat,
+    _client,
+    _counting_handler,
+    _ok,
+    _paired_registry,
+    _post_default_chat,
+)
 
+from reallms_gateway.__main__ import _selection_policies
 from reallms_gateway.config import load_config
 from reallms_gateway.gateway.policy import (
-    apply_policy, build_selection_policy, default_policy)
+    apply_policy,
+    build_selection_policy,
+    default_policy,
+)
 from reallms_gateway.gateway.registry import (
     HEALTH_DEAD,
     CandidateHealth,
@@ -38,14 +53,6 @@ from reallms_gateway.gateway.registry import (
     is_demoted,
 )
 from reallms_gateway.gateway.upstream import create_gateway_app
-from reallms_gateway.__main__ import _selection_policies
-
-from test_gateway_mapping import MINIMAL, write_config as write_base_config
-from test_gateway_selection_strategies import _candidate
-from test_gateway_wiring import (
-    _chat, _client, _counting_handler, _ok, _paired_registry,
-    _post_default_chat)
-
 
 # -- registry: the demotion predicate IS the health-demotion rule -------------------
 
@@ -55,21 +62,24 @@ def test_is_demoted_predicate_matches_select_candidates_demotion():
     # [d2, d1]. Marking d2 probed-down must demote it BELOW d1 (health
     # demotion), and the exported predicate must agree with that order - the
     # predicate is the single source of truth, not a reimplementation.
-    registry = DestinationRegistry([
-        Destination(id="d1", base_url="http://d1.invalid:1", priority=1),
-        Destination(id="d2", base_url="http://d2.invalid:2", priority=0),
-    ])
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1", priority=1),
+            Destination(id="d2", base_url="http://d2.invalid:2", priority=0),
+        ]
+    )
     registry.update_models("http://d1.invalid:1", {"Qwen4-A": {}})
     registry.update_models("http://d2.invalid:2", {"Qwen4-B": {}})
     groups = {"qwen4": "qwen4*"}
-    assert [c.base_url
-            for c in registry.select_candidates("qwen4", groups)] == [
-        "http://d2.invalid:2", "http://d1.invalid:1"]  # priority order
-    registry.set_health("http://d2.invalid:2",
-                        CandidateHealth(state=HEALTH_DEAD))
-    assert [c.base_url
-            for c in registry.select_candidates("qwen4", groups)] == [
-        "http://d1.invalid:1", "http://d2.invalid:2"]  # demoted below
+    assert [c.base_url for c in registry.select_candidates("qwen4", groups)] == [
+        "http://d2.invalid:2",
+        "http://d1.invalid:1",
+    ]  # priority order
+    registry.set_health("http://d2.invalid:2", CandidateHealth(state=HEALTH_DEAD))
+    assert [c.base_url for c in registry.select_candidates("qwen4", groups)] == [
+        "http://d1.invalid:1",
+        "http://d2.invalid:2",
+    ]  # demoted below
     assert is_demoted(registry, "http://d2.invalid:2") is True
     assert is_demoted(registry, "http://d1.invalid:1") is False
     # neutral standing: an identity never probed is NOT demoted
@@ -122,13 +132,13 @@ def test_round_robin_empty_demoted_set_rotates_full_set():
 
 def test_largest_context_unaffected_by_demoted_input():
     a, b, c = _candidate("a"), _candidate("b"), _candidate("c")
-    caps = {a.base_url: {"context": 4096},
-            b.base_url: {"context": 8192}}
+    caps = {a.base_url: {"context": 4096}, b.base_url: {"context": 8192}}
     caps[c.base_url] = {}  # hint-less: sorts last in declared order
     policy = build_selection_policy("largest-context")
     without = apply_policy(policy, "m", [a, b, c], caps)
-    with_demoted = apply_policy(policy, "m", [a, b, c], caps,
-                                frozenset({a.base_url, c.base_url}))
+    with_demoted = apply_policy(
+        policy, "m", [a, b, c], caps, frozenset({a.base_url, c.base_url})
+    )
     assert without == [b, a, c]
     assert with_demoted == without  # health input changes nothing
 
@@ -140,13 +150,16 @@ def test_selection_policies_builds_one_round_robin_per_name(tmp_path):
     # State isolation: two presented groups each get their OWN
     # round-robin instance (group A's rotation never advances group B's
     # state); the global fallback instance is separate too.
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 selection_policy = "round-robin"
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
 mini = "mini*"
 """
+    )
     config = load_config(write_base_config(tmp_path, text))
     global_policy, policies = _selection_policies(config)
     assert set(policies) == {"qwen4", "mini"}
@@ -156,7 +169,9 @@ mini = "mini*"
 
 
 def test_selection_policies_override_replaces_global_for_its_name(tmp_path):
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 selection_policy = "round-robin"
 
 [gateway.model_groups]
@@ -166,6 +181,7 @@ qwen4 = "qwen4*"
 qwen4 = "precedence"
 lfm3 = "largest-context"
 """
+    )
     config = load_config(write_base_config(tmp_path, text))
     global_policy, policies = _selection_policies(config)
     # the override REPLACES the global default for its presented name
@@ -180,7 +196,9 @@ lfm3 = "largest-context"
 def test_selection_policies_stateless_strategies_are_shared(tmp_path):
     # precedence/largest-context carry no state: the factory returns
     # the same shareable object for every name.
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 selection_policy = "precedence"
 
 [gateway.model_groups]
@@ -190,6 +208,7 @@ mini = "mini*"
 [gateway.selection_policy_overrides]
 mini = "largest-context"
 """
+    )
     config = load_config(write_base_config(tmp_path, text))
     global_policy, policies = _selection_policies(config)
     assert global_policy is default_policy
@@ -209,30 +228,32 @@ async def test_effective_policy_resolution_in_chat_path(monkeypatch):
         recorded.append((presented, policy))
         return list(candidates)
 
-    monkeypatch.setattr(
-        "reallms_gateway.gateway.upstream.apply_policy", spy)
-    registry = DestinationRegistry([
-        Destination(id="d1", base_url="http://d1.invalid:1"),
-        Destination(id="d2", base_url="http://d2.invalid:2"),
-    ])
+    monkeypatch.setattr("reallms_gateway.gateway.upstream.apply_policy", spy)
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1"),
+            Destination(id="d2", base_url="http://d2.invalid:2"),
+        ]
+    )
     registry.update_models("http://d1.invalid:1", {"Qwen4-A": {}})
     registry.update_models("http://d2.invalid:2", {"Standalone-Z": {}})
     rr = build_selection_policy("round-robin")
     app = create_gateway_app(
-        registry, {"qwen4": "qwen4*"},
+        registry,
+        {"qwen4": "qwen4*"},
         transport=httpx.MockTransport(_ok),
         selection_policy=rr,
-        selection_policy_overrides={"qwen4": default_policy})
+        selection_policy_overrides={"qwen4": default_policy},
+    )
     async with _client(app) as client:
         r1 = await client.post("/v1/chat/completions", json=_chat("qwen4"))
-        r2 = await client.post("/v1/chat/completions",
-                               json=_chat("Standalone-Z"))
+        r2 = await client.post("/v1/chat/completions", json=_chat("Standalone-Z"))
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert recorded[0][0] == "qwen4"
     assert recorded[0][1] is default_policy  # override REPLACES global
     assert recorded[1][0] == "Standalone-Z"  # unmapped id passes through
-    assert recorded[1][1] is rr              # no override -> global
+    assert recorded[1][1] is rr  # no override -> global
 
 
 async def test_chat_path_passes_demoted_set_to_seam(monkeypatch):
@@ -244,11 +265,9 @@ async def test_chat_path_passes_demoted_set_to_seam(monkeypatch):
         recorded["demoted"] = demoted
         return list(candidates)
 
-    monkeypatch.setattr(
-        "reallms_gateway.gateway.upstream.apply_policy", spy)
+    monkeypatch.setattr("reallms_gateway.gateway.upstream.apply_policy", spy)
     registry, _providers = _paired_registry()
-    registry.set_health("http://d2.invalid:2",
-                        CandidateHealth(state=HEALTH_DEAD))
+    registry.set_health("http://d2.invalid:2", CandidateHealth(state=HEALTH_DEAD))
     r = await _post_default_chat(registry)
     assert r.status_code == 200  # the request is honored regardless
     assert recorded["demoted"] == frozenset({"http://d2.invalid:2"})
@@ -259,12 +278,14 @@ async def test_round_robin_rotates_per_group_independently():
     # global round-robin with per-group instances. Interleaved requests
     # rotate each group independently: group A's rotation never
     # advances group B's offset.
-    registry = DestinationRegistry([
-        Destination(id="d1", base_url="http://d1.invalid:1"),
-        Destination(id="d2", base_url="http://d2.invalid:2"),
-        Destination(id="d3", base_url="http://d3.invalid:3"),
-        Destination(id="d4", base_url="http://d4.invalid:4"),
-    ])
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1"),
+            Destination(id="d2", base_url="http://d2.invalid:2"),
+            Destination(id="d3", base_url="http://d3.invalid:3"),
+            Destination(id="d4", base_url="http://d4.invalid:4"),
+        ]
+    )
     registry.update_models("http://d1.invalid:1", {"Qwen4-A": {}})
     registry.update_models("http://d2.invalid:2", {"Qwen4-B": {}})
     registry.update_models("http://d3.invalid:3", {"Mini-X": {}})
@@ -272,19 +293,28 @@ async def test_round_robin_rotates_per_group_independently():
     groups = {"qwen4": "qwen4*", "mini": "mini*"}
     handler, contacted = _counting_handler()
     app = create_gateway_app(
-        registry, groups,
+        registry,
+        groups,
         transport=httpx.MockTransport(handler),
         selection_policy=build_selection_policy("round-robin"),
         selection_policy_overrides={
-            name: build_selection_policy("round-robin") for name in groups})
+            name: build_selection_policy("round-robin") for name in groups
+        },
+    )
     async with _client(app) as client:
         for model in ("qwen4", "mini", "qwen4", "mini", "qwen4", "mini"):
             r = await client.post("/v1/chat/completions", json=_chat(model))
             assert r.status_code == 200
     # independent offsets: qwen4 leads d1, d2, d1; mini leads d3, d4, d3.
     # (A shared instance would give d1, d4, d1, d4, d1, d4 instead.)
-    assert contacted == ["d1.invalid", "d3.invalid", "d2.invalid",
-                         "d4.invalid", "d1.invalid", "d3.invalid"]
+    assert contacted == [
+        "d1.invalid",
+        "d3.invalid",
+        "d2.invalid",
+        "d4.invalid",
+        "d1.invalid",
+        "d3.invalid",
+    ]
 
 
 async def test_pass_through_ids_share_one_rotation_offset():
@@ -297,22 +327,23 @@ async def test_pass_through_ids_share_one_rotation_offset():
     # test_round_robin_rotates_per_group_independently; this pin stops
     # a refactor from silently flipping the sharing behavior either
     # way.
-    registry = DestinationRegistry([
-        Destination(id="d1", base_url="http://d1.invalid:1"),
-        Destination(id="d2", base_url="http://d2.invalid:2"),
-        Destination(id="d3", base_url="http://d3.invalid:3"),
-    ])
-    registry.update_models("http://d1.invalid:1",
-                           {"Alpha": {}, "Bravo": {}})
-    registry.update_models("http://d2.invalid:2",
-                           {"Alpha": {}, "Bravo": {}})
-    registry.update_models("http://d3.invalid:3",
-                           {"Alpha": {}, "Bravo": {}})
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1"),
+            Destination(id="d2", base_url="http://d2.invalid:2"),
+            Destination(id="d3", base_url="http://d3.invalid:3"),
+        ]
+    )
+    registry.update_models("http://d1.invalid:1", {"Alpha": {}, "Bravo": {}})
+    registry.update_models("http://d2.invalid:2", {"Alpha": {}, "Bravo": {}})
+    registry.update_models("http://d3.invalid:3", {"Alpha": {}, "Bravo": {}})
     handler, contacted = _counting_handler()
     app = create_gateway_app(
-        registry, {"qwen4": "qwen4*"},
+        registry,
+        {"qwen4": "qwen4*"},
         transport=httpx.MockTransport(handler),
-        selection_policy=build_selection_policy("round-robin"))
+        selection_policy=build_selection_policy("round-robin"),
+    )
     # no overrides: "Alpha"/"Bravo" match no group and carry no
     # override key -> BOTH resolve to the one global instance.
     async with _client(app) as client:
@@ -321,22 +352,22 @@ async def test_pass_through_ids_share_one_rotation_offset():
             assert r.status_code == 200
     # one shared rotation: d1, d2, d3, d1. Independent per-name
     # instances would give d1, d1, d2, d2 instead.
-    assert contacted == ["d1.invalid", "d2.invalid", "d3.invalid",
-                         "d1.invalid"]
+    assert contacted == ["d1.invalid", "d2.invalid", "d3.invalid", "d1.invalid"]
 
 
 # -- disclosure: effective selection policy (names only) ----------------------------
 
 
-async def test_startup_disclosure_shows_selection_policy(monkeypatch,
-                                                         tmp_path, capsys):
+async def test_startup_disclosure_shows_selection_policy(monkeypatch, tmp_path, capsys):
     from reallms_gateway import __main__ as entry
 
     seen: dict = {}
     monkeypatch.setattr(
-        "uvicorn.run",
-        lambda app, *, host, port, log_level: seen.update(app=app))
-    text = MINIMAL + """
+        "uvicorn.run", lambda app, *, host, port, log_level: seen.update(app=app)
+    )
+    text = (
+        MINIMAL
+        + """
 selection_policy = "round-robin"
 
 [gateway.model_groups]
@@ -348,45 +379,49 @@ base_url = "http://d1.invalid:1"
 [gateway.selection_policy_overrides]
 qwen4 = "largest-context"
 """
+    )
     config_path = write_base_config(tmp_path, text)
     assert entry.main(["--config", str(config_path)]) == 0
     out = capsys.readouterr().out
     assert out.count("gateway startup policy\n") == 1
-    assert ("selection policy: round-robin | "
-            "per-model overrides: qwen4=largest-context") in out
+    assert (
+        "selection policy: round-robin | per-model overrides: qwen4=largest-context"
+    ) in out
     # sanitization: the selection-policy line carries NAMES only -
     # no URLs, no key material (sanitization discipline)
-    line = next(ln for ln in out.splitlines()
-                if ln.startswith("selection policy:"))
+    line = next(ln for ln in out.splitlines() if ln.startswith("selection policy:"))
     assert "://" not in line
     assert "key" not in line
 
 
 async def test_startup_disclosure_selection_policy_without_overrides(
-        monkeypatch, tmp_path, capsys):
+    monkeypatch, tmp_path, capsys
+):
     from reallms_gateway import __main__ as entry
 
-    monkeypatch.setattr(
-        "uvicorn.run",
-        lambda app, *, host, port, log_level: None)
-    text = MINIMAL + """
+    monkeypatch.setattr("uvicorn.run", lambda app, *, host, port, log_level: None)
+    text = (
+        MINIMAL
+        + """
 selection_policy = "largest-context"
 
 [gateway.model_groups]
 qwen4 = "qwen4*"
 """
+    )
     config_path = write_base_config(tmp_path, text)
     assert entry.main(["--config", str(config_path)]) == 0
     out = capsys.readouterr().out
-    assert ("selection policy: largest-context | "
-            "per-model overrides: none") in out
+    assert ("selection policy: largest-context | per-model overrides: none") in out
 
 
 def test_disclosure_without_selection_policy_renders_unchanged():
     # Additive field: callers that supply no selection policy render
     # exactly as before (no new line, byte-identical structure).
     from reallms_gateway.gateway.disclosure import (
-        DisclosureInputs, render_startup_policy)
+        DisclosureInputs,
+        render_startup_policy,
+    )
 
     inputs = DisclosureInputs(
         model_groups={"qwen4": "qwen4*"},
@@ -396,7 +431,8 @@ def test_disclosure_without_selection_policy_renders_unchanged():
         stale_after_seconds=None,
         degradation_policy="hide",
         global_key_configured=False,
-        override_models=())
+        override_models=(),
+    )
     out = render_startup_policy(inputs)
     assert "selection policy" not in out
     assert "degradation policy: hide" in out

@@ -28,8 +28,8 @@ assembly (``reallms_gateway.__main__``).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Callable, Mapping
 
 from reallms_gateway.gateway.policy import RoutingPolicy
 from reallms_gateway.gateway.probe import ProbeScheduler
@@ -92,6 +92,8 @@ def per_request_log_level(knob: str) -> int | str:
     truth for that rule - the assembly's ``_apply_log_level`` and the
     app lifespan both call this. Pure derivation: no logger is
     touched; callers apply the returned level via ``setLevel``."""
-    return (logging.DEBUG if knob == "DEBUG"
-            else logging.WARNING if knob == "INFO"
-            else knob)
+    if knob == "DEBUG":
+        return logging.DEBUG
+    if knob == "INFO":
+        return logging.WARNING
+    return knob

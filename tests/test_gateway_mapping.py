@@ -65,9 +65,9 @@ def test_glob_anchor_is_exact_not_before_trailing_newline():
 def test_glob_metacharacters_are_literal():
     groups = {"dot": "a.b", "plus": "a+b", "qmark": "a?b", "bracket": "a[b"}
     assert map_model("a.b", groups) == "dot"
-    assert map_model("axb", groups) == "axb"        # . is literal, not any
+    assert map_model("axb", groups) == "axb"  # . is literal, not any
     assert map_model("a+b", groups) == "plus"
-    assert map_model("aab", groups) == "aab"        # ? is literal, not one
+    assert map_model("aab", groups) == "aab"  # ? is literal, not one
     assert map_model("a[b", groups) == "bracket"
 
 
@@ -107,13 +107,13 @@ def test_gateway_section_defaults_empty(tmp_path):
 
 
 def test_gateway_unknown_option_is_config_error(tmp_path):
-    text = MINIMAL + 'mystery_knob = 1\n'
+    text = MINIMAL + "mystery_knob = 1\n"
     with pytest.raises(ConfigError, match="mystery_knob"):
         load_config(write_config(tmp_path, text))
 
 
 def test_gateway_must_be_a_table(tmp_path):
-    text = MINIMAL + '\ngateway = 5\n'
+    text = MINIMAL + "\ngateway = 5\n"
     with pytest.raises(ConfigError, match="gateway"):
         load_config(write_config(tmp_path, text))
 
@@ -125,8 +125,8 @@ def test_model_groups_must_be_a_table(tmp_path):
 
 
 def test_model_group_pattern_must_be_non_empty_string(tmp_path):
-    for value in ('""', "5", 'true'):
-        text = MINIMAL + f'\n[gateway.model_groups]\nqwen4 = {value}\n'
+    for value in ('""', "5", "true"):
+        text = MINIMAL + f"\n[gateway.model_groups]\nqwen4 = {value}\n"
         with pytest.raises(ConfigError, match="qwen4"):
             load_config(write_config(tmp_path, text))
 

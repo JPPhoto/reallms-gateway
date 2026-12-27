@@ -22,9 +22,8 @@ Fakes only - never a real backend.
 
 from __future__ import annotations
 
-from reallms_gateway.config import _MIB
-
-from test_gateway_mapping import MINIMAL, write_config as write_base_config
+from test_gateway_mapping import MINIMAL
+from test_gateway_mapping import write_config as write_base_config
 from test_gateway_upstream import (
     GATEWAY_KEY,
     OVERRIDE_KEY,
@@ -35,11 +34,16 @@ from test_gateway_upstream import (
 )
 from test_gateway_wiring import _counting_handler
 
-_FOREIGN_HOST_ERROR = {"error": {
-    "code": 403,
-    "message": "foreign Host header; loopback-only deployment "
-               "accepts loopback Hosts only",
-    "type": "authentication_error"}}
+from reallms_gateway.config import _MIB
+
+_FOREIGN_HOST_ERROR = {
+    "error": {
+        "code": 403,
+        "message": "foreign Host header; loopback-only deployment "
+        "accepts loopback Hosts only",
+        "type": "authentication_error",
+    }
+}
 
 
 # -- per-request Host guard in keyed deployments ---------------------------------
@@ -53,13 +57,15 @@ async def test_overrides_only_unauthenticated_chat_foreign_host_403():
     handler, contacted = _counting_handler()
     app = app_for(model_keys={"qwen4": OVERRIDE_KEY}, handler=handler)
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", json=chat("plain"),
-                              headers={"Host": "evil.example"})
+        r = await client.post(
+            "/v1/chat/completions", json=chat("plain"), headers={"Host": "evil.example"}
+        )
         assert r.status_code == 403
         assert r.json() == _FOREIGN_HOST_ERROR
         assert contacted == []  # zero destination side effects
-        r = await client.post("/v1/chat/completions", json=chat("plain"),
-                              headers={"Host": "localhost"})
+        r = await client.post(
+            "/v1/chat/completions", json=chat("plain"), headers={"Host": "localhost"}
+        )
         assert r.status_code == 200
 
 
@@ -68,13 +74,17 @@ async def test_overrides_only_keyed_requests_host_unchanged():
     # UNCHANGED (wrong key -> 401, right key -> served under any Host)
     app = app_for(model_keys={"qwen4": OVERRIDE_KEY})
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers={"Host": "evil.example",
-                                       **bearer("not-the-key")})
+        r = await client.post(
+            "/v1/chat/completions",
+            json=chat(),
+            headers={"Host": "evil.example", **bearer("not-the-key")},
+        )
         assert r.status_code == 401
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers={"Host": "evil.example",
-                                       **bearer(OVERRIDE_KEY)})
+        r = await client.post(
+            "/v1/chat/completions",
+            json=chat(),
+            headers={"Host": "evil.example", **bearer(OVERRIDE_KEY)},
+        )
         assert r.status_code == 200
 
 
@@ -101,8 +111,7 @@ async def test_global_key_deployment_host_guard_absent():
             headers = {"Host": "evil.example"}
             if auth is not None:
                 headers.update(auth)
-            r = await client.post("/v1/chat/completions", json=chat(),
-                                  headers=headers)
+            r = await client.post("/v1/chat/completions", json=chat(), headers=headers)
             assert r.status_code == expected
 
 
@@ -132,24 +141,24 @@ def _run_gateway_main(monkeypatch, tmp_path, text):
 
 
 def _config_with_body_knobs(mib: int, timeout: float) -> str:
-    return (MINIMAL
-            + f"max_request_mib = {mib}\n"
-            + f"body_read_timeout_seconds = {timeout}\n")
+    return (
+        MINIMAL
+        + f"max_request_mib = {mib}\n"
+        + f"body_read_timeout_seconds = {timeout}\n"
+    )
 
 
 def test_body_size_knobs_reach_gateway_app(monkeypatch, tmp_path):
     # The configured knob values reach create_gateway_app - a live
     # gateway enforces THEM, not the defaults
-    recorded = _run_gateway_main(
-        monkeypatch, tmp_path, _config_with_body_knobs(2, 7.5))
+    recorded = _run_gateway_main(monkeypatch, tmp_path, _config_with_body_knobs(2, 7.5))
     assert recorded["max_request_bytes"] == 2 * _MIB
     assert recorded["body_read_timeout_seconds"] == 7.5
 
 
 def test_body_size_knobs_unset_use_defaults(monkeypatch, tmp_path):
     # unset knobs: the documented defaults (16 MiB / 30s) flow through
-    recorded = _run_gateway_main(
-        monkeypatch, tmp_path, MINIMAL)
+    recorded = _run_gateway_main(monkeypatch, tmp_path, MINIMAL)
     assert recorded["max_request_bytes"] == 16 * _MIB
     assert recorded["body_read_timeout_seconds"] == 30.0
 
@@ -164,12 +173,19 @@ async def test_deeply_nested_json_body_is_400_not_500():
     app = app_for()
     body = b"[" * 10000 + b"]" * 10000  # ~20 KB; RecursionError at 10k
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", content=body,
-                              headers={"content-type": "application/json"})
+        r = await client.post(
+            "/v1/chat/completions",
+            content=body,
+            headers={"content-type": "application/json"},
+        )
     assert r.status_code == 400
-    assert r.json() == {"error": {
-        "code": 400, "message": "malformed JSON body",
-        "type": "invalid_request_error"}}
+    assert r.json() == {
+        "error": {
+            "code": 400,
+            "message": "malformed JSON body",
+            "type": "invalid_request_error",
+        }
+    }
 
 
 async def test_malformed_json_body_400_shape_unchanged():
@@ -177,12 +193,19 @@ async def test_malformed_json_body_400_shape_unchanged():
     # RecursionError addition must not alter the ValueError path)
     app = app_for()
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", content=b"{not json",
-                              headers={"content-type": "application/json"})
+        r = await client.post(
+            "/v1/chat/completions",
+            content=b"{not json",
+            headers={"content-type": "application/json"},
+        )
     assert r.status_code == 400
-    assert r.json() == {"error": {
-        "code": 400, "message": "malformed JSON body",
-        "type": "invalid_request_error"}}
+    assert r.json() == {
+        "error": {
+            "code": 400,
+            "message": "malformed JSON body",
+            "type": "invalid_request_error",
+        }
+    }
 
 
 # -- body validation: object shape + model field -------------------------------
@@ -193,12 +216,19 @@ async def test_json_non_object_body_is_400():
     # never a 500 from payload.get on a list
     app = app_for()
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", content=b"[1, 2, 3]",
-                              headers={"content-type": "application/json"})
+        r = await client.post(
+            "/v1/chat/completions",
+            content=b"[1, 2, 3]",
+            headers={"content-type": "application/json"},
+        )
     assert r.status_code == 400
-    assert r.json() == {"error": {
-        "code": 400, "message": "request body must be a JSON object",
-        "type": "invalid_request_error"}}
+    assert r.json() == {
+        "error": {
+            "code": 400,
+            "message": "request body must be a JSON object",
+            "type": "invalid_request_error",
+        }
+    }
 
 
 async def test_missing_or_non_string_model_is_400():
@@ -210,7 +240,10 @@ async def test_missing_or_non_string_model_is_400():
         for body in ({}, {"model": ""}, {"model": 42}):
             r = await client.post("/v1/chat/completions", json=body)
             assert r.status_code == 400
-            assert r.json() == {"error": {
-                "code": 400,
-                "message": "model is required and must be a string",
-                "type": "invalid_request_error"}}
+            assert r.json() == {
+                "error": {
+                    "code": 400,
+                    "message": "model is required and must be a string",
+                    "type": "invalid_request_error",
+                }
+            }

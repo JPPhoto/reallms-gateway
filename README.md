@@ -153,7 +153,8 @@ must still be installed in the venv. Install **is** required for
 `python -m reallms_gateway` (the entry point), unless you run with
 `PYTHONPATH=src` instead.
 
-Runtime deps: FastAPI, Uvicorn, HTTPX. Dev deps: pytest, pytest-asyncio.
+Runtime deps: FastAPI, Uvicorn, HTTPX. Dev deps: pytest, pytest-asyncio,
+ruff, mypy.
 
 Or skip the local install entirely and run the gateway in Docker: see
 `Docker deployment` below.
@@ -268,7 +269,8 @@ fails the request, and probe state never gates admission.
   Baked destinations are keyless - they carry no API key file. An endpoint
   that requires a key must instead be declared under
   `[gateway.destinations]` with `api_key_file`. A provider base URL carrying
-  a non-standard path (anything but `/v1`) normalizes to the origin with a
+  a non-standard path (anything but the standard forms - no path, `/v1`,
+  and their trailing-slash variants) normalizes to the origin with a
   warning - the request route can change, so declare such endpoints in the
   gateway config.
 
@@ -658,12 +660,16 @@ to be readable inside the container.
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q                 # full suite (479 passed, 3 skipped)
+.venv/bin/python -m pytest -q                 # full suite
+.venv/bin/ruff check .                        # lint gate (CI runs it)
+.venv/bin/ruff format --check .               # format gate (CI runs it)
+.venv/bin/mypy                                # type gate (CI runs it)
 jscpd src tests --min-tokens 50               # duplication gate (CI runs it)
 ```
 
-To run the newline and duplication gates before each commit, install the
-optional pre-commit hooks (Node.js and `npx` are required for `jscpd`):
+To run the newline, lint, and duplication gates before each commit,
+install the optional pre-commit hooks (Node.js and `npx` are required
+for `jscpd`):
 
 ```bash
 uv pip install --python .venv/bin/python pre-commit

@@ -17,8 +17,11 @@ import pytest
 
 from reallms_gateway.config import ConfigError, load_config
 from reallms_gateway.gateway.policy import (
-    SELECTION_POLICIES, apply_policy, build_selection_policy,
-    default_policy)
+    SELECTION_POLICIES,
+    apply_policy,
+    build_selection_policy,
+    default_policy,
+)
 from reallms_gateway.gateway.registry import Candidate, Destination
 
 BASE = """
@@ -27,11 +30,13 @@ BASE = """
 
 
 def _candidate(name: str) -> Candidate:
-    return Candidate(base_url=f"http://{name}.invalid",
-                     request_url=f"http://{name}.invalid/v1",
-                     models={}, source=name,
-                     destination=Destination(id=name,
-                                             base_url=f"http://{name}.invalid"))
+    return Candidate(
+        base_url=f"http://{name}.invalid",
+        request_url=f"http://{name}.invalid/v1",
+        models={},
+        source=name,
+        destination=Destination(id=name, base_url=f"http://{name}.invalid"),
+    )
 
 
 def _load(tmp_path: Path, gateway_text: str):
@@ -44,8 +49,7 @@ def _load(tmp_path: Path, gateway_text: str):
 
 
 def test_mvp_menu_is_pinned():
-    assert set(SELECTION_POLICIES) == {"precedence", "largest-context",
-                                       "round-robin"}
+    assert set(SELECTION_POLICIES) == {"precedence", "largest-context", "round-robin"}
     for name in SELECTION_POLICIES:
         assert callable(build_selection_policy(name))
 
@@ -61,8 +65,7 @@ def test_precedence_is_the_default_pass_through():
     assert build_selection_policy("precedence") is default_policy
     a, b, c = _candidate("a"), _candidate("b"), _candidate("c")
     candidates = [a, b, c]
-    result = apply_policy(build_selection_policy("precedence"), "m",
-                          candidates, {})
+    result = apply_policy(build_selection_policy("precedence"), "m", candidates, {})
     assert result == candidates  # declared order verbatim
 
 
@@ -71,9 +74,11 @@ def test_precedence_is_the_default_pass_through():
 
 def test_largest_context_sorts_descending_ties_by_declared_order():
     a, b, c = _candidate("a"), _candidate("b"), _candidate("c")
-    caps = {a.base_url: {"context": 4096},
-            b.base_url: {"context": 8192},
-            c.base_url: {"context": 4096}}
+    caps = {
+        a.base_url: {"context": 4096},
+        b.base_url: {"context": 8192},
+        c.base_url: {"context": 4096},
+    }
     policy = build_selection_policy("largest-context")
     assert apply_policy(policy, "m", [a, b, c], caps) == [b, a, c]
     # pure strategy: same input + same state -> same output
@@ -82,18 +87,23 @@ def test_largest_context_sorts_descending_ties_by_declared_order():
 
 def test_largest_context_hintless_sort_last_in_declared_order():
     a, b, c, d = (_candidate(n) for n in "abcd")
-    caps = {b.base_url: {"context": 8192},
-            c.base_url: {"thinking": True}}  # no context key
-    result = apply_policy(build_selection_policy("largest-context"),
-                          "m", [a, b, c, d], caps)
+    caps = {
+        b.base_url: {"context": 8192},
+        c.base_url: {"thinking": True},
+    }  # no context key
+    result = apply_policy(
+        build_selection_policy("largest-context"), "m", [a, b, c, d], caps
+    )
     assert result == [b, a, c, d]  # b biggest; a/c/d hint-less in declared order
 
 
 def test_largest_context_all_hintless_is_precedence():
     a, b, c = _candidate("a"), _candidate("b"), _candidate("c")
-    caps = {a.base_url: {"context": "8192"},  # non-numeric: hint-less
-            b.base_url: {"context": None},
-            c.base_url: {"context": True}}    # bool is not a hint
+    caps = {
+        a.base_url: {"context": "8192"},  # non-numeric: hint-less
+        b.base_url: {"context": None},
+        c.base_url: {"context": True},
+    }  # bool is not a hint
     policy = build_selection_policy("largest-context")
     assert apply_policy(policy, "m", [a, b, c], caps) == [a, b, c]
     assert apply_policy(policy, "m", [a, b, c], {}) == [a, b, c]
@@ -118,8 +128,7 @@ def test_round_robin_state_is_per_instance():
     a, b = _candidate("a"), _candidate("b")
     first = build_selection_policy("round-robin")
     second = build_selection_policy("round-robin")
-    assert apply_policy(first, "m", [a, b], {}) == \
-        apply_policy(second, "m", [a, b], {})
+    assert apply_policy(first, "m", [a, b], {}) == apply_policy(second, "m", [a, b], {})
 
 
 def test_round_robin_covers_full_set_never_subsets():
@@ -175,17 +184,17 @@ def test_invalid_selection_policy_fails_validation(tmp_path):
 
 
 def test_per_group_override_parses(tmp_path):
-    text = ('\nselection_policy = "round-robin"\n\n'
-            '[gateway.selection_policy_overrides]\n'
-            'qwen4 = "largest-context"\n')
+    text = (
+        '\nselection_policy = "round-robin"\n\n'
+        "[gateway.selection_policy_overrides]\n"
+        'qwen4 = "largest-context"\n'
+    )
     config = _load(tmp_path, text)
     assert config.gateway_selection_policy == "round-robin"
-    assert config.gateway_selection_policy_overrides == {
-        "qwen4": "largest-context"}
+    assert config.gateway_selection_policy_overrides == {"qwen4": "largest-context"}
 
 
 def test_invalid_override_value_fails_validation(tmp_path):
-    text = ('\n[gateway.selection_policy_overrides]\n'
-            'qwen4 = "bogus"\n')
+    text = '\n[gateway.selection_policy_overrides]\nqwen4 = "bogus"\n'
     with pytest.raises(ConfigError, match="must be one of"):
         _load(tmp_path, text)

@@ -18,7 +18,8 @@ ENV_VAR = "LCP_LIVE_OPENCODE_CONFIG"
 _LIVE_PATH = os.environ.get(ENV_VAR, "")
 pytestmark = pytest.mark.skipif(
     not (_LIVE_PATH and Path(_LIVE_PATH).is_file()),
-    reason=f"{ENV_VAR} unset or not an existing file (opt-in live test)")
+    reason=f"{ENV_VAR} unset or not an existing file (opt-in live test)",
+)
 
 
 def test_live_config_parses_and_ingests():
@@ -40,8 +41,10 @@ def test_live_config_determines_models_and_endpoints():
             assert model_id and isinstance(hints, dict)
     for provider in sorted(result):
         entry = result[provider]
-        print(f"[live opencode] {provider}: base_url={entry['base_url']!r} "
-              f"models={sorted(entry['models'])}")
+        print(
+            f"[live opencode] {provider}: base_url={entry['base_url']!r} "
+            f"models={sorted(entry['models'])}"
+        )
 
 
 _SECRET_NAME_PARTS = ("key", "token", "secret", "password")
@@ -54,10 +57,11 @@ def _secret_like_fields(data):
     def walk(node, path):
         if isinstance(node, dict):
             for key, value in node.items():
-                if (isinstance(key, str)
-                        and any(part in key.lower()
-                                for part in _SECRET_NAME_PARTS)
-                        and isinstance(value, str)):
+                if (
+                    isinstance(key, str)
+                    and any(part in key.lower() for part in _SECRET_NAME_PARTS)
+                    and isinstance(value, str)
+                ):
                     found.append((f"{path}.{key}", value))
                 walk(value, f"{path}.{key}")
         elif isinstance(node, list):
@@ -73,8 +77,7 @@ def test_live_config_keys_never_reach_result():
     from reallms_gateway.gateway.opencode import ingest_opencode_configs
 
     path = Path(os.environ[ENV_VAR])
-    secrets = _secret_like_fields(
-        jsonc.loads(path.read_text(encoding="utf-8")))
+    secrets = _secret_like_fields(jsonc.loads(path.read_text(encoding="utf-8")))
     assert secrets, "no secret-like fields found; canary would be vacuous"
     print(f"[live opencode] canary: {len(secrets)} secret-like field(s)")
 
@@ -94,8 +97,13 @@ def test_live_config_keys_never_reach_result():
 
     walk_strings(result)
     leaked = next(
-        (field_path for field_path, value in secrets
-         if value in rendered or any(value == s for s in strings)),
-        None)
-    assert leaked is None, \
+        (
+            field_path
+            for field_path, value in secrets
+            if value in rendered or any(value == s for s in strings)
+        ),
+        None,
+    )
+    assert leaked is None, (
         f"secret leaked into ingestion result at field path: {leaked}"
+    )

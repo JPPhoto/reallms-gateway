@@ -53,9 +53,9 @@ needed and are never logged, repr'd, or cross-forwarded.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping
 from urllib.parse import urlsplit
 
 import httpx
@@ -75,6 +75,10 @@ _USERINFO = re.compile(r"//[^/?#]*@")
 _CRED_GARBAGE = re.compile(r"//[^/?#]*:[^/?#]*(?=[/?#][\s\S]*@)")
 
 
+class RegistryError(Exception):
+    """Invalid destination input; fail fast with a precise message."""
+
+
 def _redact_url(value: str) -> str:
     """The URL as it may appear in an error message: userinfo masked,
     so embedded credentials never reach startup stderr or the reload
@@ -84,54 +88,41 @@ def _redact_url(value: str) -> str:
     return _CRED_GARBAGE.sub("//", _USERINFO.sub("//", value))
 
 
-class RegistryError(Exception):
-    """Invalid destination input; fail fast with a precise message."""
-
-
 def _split_origin(value: str, *, allow_path: bool) -> str:
     """Normalize a base URL to ``scheme://host[:port]`` (candidate identity).
 
     Embedded credentials, query, fragment, and (unless ``allow_path``)
     any path are rejected. Default ports are stripped; IPv6 hosts are
-    re-bracketed.
+    re-bracketed. Syntax refusals (unparsable URL, malformed port,
+    invalid IPv6 literal) carry fixed wording - the port-refusal text
+    quotes the offending port string, so with credential-shaped
+    garbage in the authority a fixed reason names the failure without
+    echoing it.
     """
     try:
         parts = urlsplit(value)
-    except ValueError as exc:
-        # syntax refusals (e.g. an invalid IPv6 literal): the message
-        # is fixed wording, no URL material echoed
-        raise RegistryError(
-            f"invalid base URL {_redact_url(value)!r}: {exc}") from exc
-    try:
         port = parts.port
     except ValueError as exc:
-        detail = f": {exc}"
-        if _CRED_GARBAGE.search(value):
-            # the port-refusal text quotes the offending port string
-            # (URL material); with credential-shaped garbage in the
-            # authority, a fixed reason names the failure without it
-            detail = ": invalid port"
-        raise RegistryError(
-            f"invalid base URL {_redact_url(value)!r}{detail}") from exc
+        detail = ": invalid port" if _CRED_GARBAGE.search(value) else f": {exc}"
+        raise RegistryError(f"invalid base URL {_redact_url(value)!r}{detail}") from exc
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise RegistryError(
-            f"base URL must be http(s) with a host: "
-            f"{_redact_url(value)!r}")
+            f"base URL must be http(s) with a host: {_redact_url(value)!r}"
+        )
     if parts.username is not None or parts.password is not None:
         raise RegistryError(
-            f"embedded credentials are rejected: "
-            f"{_redact_url(value)!r}")
+            f"embedded credentials are rejected: {_redact_url(value)!r}"
+        )
     if parts.query or parts.fragment:
-        raise RegistryError(
-            f"query/fragment are rejected: {_redact_url(value)!r}")
+        raise RegistryError(f"query/fragment are rejected: {_redact_url(value)!r}")
     if not allow_path and parts.path not in ("", "/"):
         raise RegistryError(
-            f"path is rejected (fixed origin required): "
-            f"{_redact_url(value)!r}")
+            f"path is rejected (fixed origin required): {_redact_url(value)!r}"
+        )
     host = parts.hostname
     if ":" in host:  # IPv6 literal: re-bracket for the wire
         host = f"[{host}]"
-    if port is not None and port != _DEFAULT_PORTS.get(parts.scheme):
+    if port is not None and port != _DEFAULT_PORTS[parts.scheme]:
         return f"{parts.scheme}://{host}:{port}"
     return f"{parts.scheme}://{host}"
 
@@ -183,15 +174,14 @@ class Destination:
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
             raise RegistryError("destination id must be a non-empty string")
-        object.__setattr__(self, "base_url",
-                           normalize_base_url(self.base_url))
+        object.__setattr__(self, "base_url", normalize_base_url(self.base_url))
         if self.priority is not None and (
-                not isinstance(self.priority, int)
-                or isinstance(self.priority, bool) or self.priority < 0):
-            raise RegistryError(
-                "priority must be an integer >= 0 or absent")
-        if not all(isinstance(model, str) and model
-                   for model in self.models):
+            isinstance(self.priority, bool)
+            or not isinstance(self.priority, int)
+            or self.priority < 0
+        ):
+            raise RegistryError("priority must be an integer >= 0 or absent")
+        if not all(isinstance(x, str) and x for x in self.models):
             raise RegistryError("models must be non-empty strings")
 
 
@@ -200,7 +190,10 @@ class Candidate:
     """One routable candidate for selection (identity = ``base_url``).
 
     ``models`` is the known model set: model id -> hints (context,
-    reasoning); empty until probing fills static-only candidates.
+    reasoning); seeded from the destination's ``models`` list (empty hints)
+    at construction, empty for unseeded destinations until the first
+    successful probe fills the model IDs - probes refresh model IDs and
+    never add hints.
     ``request_url`` is the operational URL for routing and is the
     OpenAI-compatible API root: ``base_url + "/v1"`` - every candidate
     is a destination whose normalized origin never carries a path, so
@@ -214,16 +207,6 @@ class Candidate:
     models: dict[str, dict]
     source: str
     destination: Destination
-
-
-def _make_candidate(dest: Destination, models: dict) -> Candidate:
-    """Candidate for a destination: the request URL is the OpenAI API
-    root (origin + /v1), source is the destination id. The caller
-    decides the model-set aliasing (defensive copy vs live)."""
-    return Candidate(base_url=dest.base_url,
-                     request_url=f"{dest.base_url}/v1",
-                     models=models,
-                     source=dest.id, destination=dest)
 
 
 HEALTH_ALIVE = "alive"
@@ -255,16 +238,23 @@ class CandidateHealth:
     thinking: bool | None = None
 
 
+def _candidate(dest: Destination, models: dict[str, dict]) -> Candidate:
+    """Candidate for a destination: the request URL is the OpenAI API
+    root (origin + /v1), source is the destination id. The caller
+    decides the model-set aliasing (defensive copy vs live)."""
+    return Candidate(dest.base_url, dest.base_url + "/v1", models, dest.id, dest)
+
+
 class DestinationRegistry:
     """Destinations and their known model sets (mutate only on the
     event loop; plain data structure, no locks). Every candidate is a
     destination."""
 
     def __init__(self, destinations: Iterable[Destination] = ()):
-        self._destinations: list[Destination] = list(destinations)
+        self._destinations = list(destinations)
         # normalized origin -> the destination's known model set
         # (seeded from `models`, refreshed by probes)
-        self._attached: dict[str, dict[str, dict]] = {}
+        self._models: dict[str, dict[str, dict]] = {}
         # candidate identity (normalized base URL) -> health record
         # (probe results); absent = never probed = neutral
         self._health: dict[str, CandidateHealth] = {}
@@ -275,9 +265,9 @@ class DestinationRegistry:
         # failed probe never touches it.
         for dest in self._destinations:
             if dest.models:
-                target = self._attached.setdefault(dest.base_url, {})
-                for model_id in dest.models:
-                    target.setdefault(model_id, {})
+                known = self._models.setdefault(dest.base_url, {})
+                for model in dest.models:
+                    known.setdefault(model, {})
 
     @property
     def destinations(self) -> tuple[Destination, ...]:
@@ -286,47 +276,44 @@ class DestinationRegistry:
     def register(self, destination: Destination) -> None:
         """Runtime registration; call on the event loop. Duplicate
         ids are refused - one declared entry per destination id."""
-        if any(d.id == destination.id for d in self._destinations):
-            raise RegistryError(
-                f"duplicate destination id: {destination.id!r}")
+        if any(item.id == destination.id for item in self._destinations):
+            raise RegistryError(f"duplicate destination id: {destination.id!r}")
         self._destinations.append(destination)
 
-    def select_candidates(self, presented_model: str,
-                          groups: Mapping[str, str]) -> list[Candidate]:
+    def select_candidates(
+        self, presented_model: str, groups: Mapping[str, str]
+    ) -> list[Candidate]:
         """Selection for a presented model name: candidates whose
         known model set contains >=1 model mapping to ``presented_model``,
         sorted by (priority, declaration order); candidates without
         declared priority come after prioritized ones in declaration
         order. Deterministic. (Merged endpoints are destinations - no
         separate fallback enumeration.)"""
-        matched: list[tuple[Destination, int]] = []
+        selected = []
         for index, dest in enumerate(self._destinations):
-            models = self._attached.get(dest.base_url, {})
-            if _serves(models, presented_model, groups):
-                matched.append((dest, index))
-        matched.sort(key=lambda pair: (
-            pair[0].priority is None,
-            pair[0].priority if pair[0].priority is not None else 0,
-            pair[1]))
+            models = self._models.get(dest.base_url, {})
+            if any(map_model(model, groups) == presented_model for model in models):
+                selected.append((dest, index, models))
+        selected.sort(
+            key=lambda row: (row[0].priority is None, row[0].priority or 0, row[1])
+        )
         # DEFENSIVE COPY of the known model set - a request-path
         # Candidate must never alias the registry internal dict
-        # (update_models mutates it in place). registry.candidates()
-        # (the probe enumeration) KEEPS the live alias on purpose:
-        # probe delta reads depend on it.
-        candidates = [
-            _make_candidate(
-                dest, {model_id: dict(hints) for model_id, hints
-                      in self._attached.get(dest.base_url, {}).items()})
-            for dest, _ in matched]
+        # (update_models mutates it in place). candidates() (the probe
+        # enumeration) KEEPS the live alias on purpose: probe delta
+        # reads depend on it.
+        result = [
+            _candidate(d, {m: dict(h) for m, h in models.items()})
+            for d, _, models in selected
+        ]
         # Advisory health preference - fresh probed-down candidates
         # demoted below alive/no-evidence ones, NEVER excluded. Stable
         # sort: base order preserved within each group; without health
         # records every candidate is neutral and the order is
         # unchanged. The predicate is the exported single source of
         # truth (is_demoted), also consumed by the policy seam.
-        candidates.sort(key=lambda c: (
-            1 if is_demoted(self, c.base_url) else 0))
-        return candidates
+        result.sort(key=lambda item: is_demoted(self, item.base_url))
+        return result
 
     def candidates(self) -> list[Candidate]:
         """Every candidate regardless of model coverage - the probe
@@ -335,8 +322,9 @@ class DestinationRegistry:
         declaration order. ``models`` is the registry's live model
         mapping for that identity (probe updates are visible through
         it)."""
-        return [_make_candidate(dest, self._attached.get(dest.base_url, {}))
-                for dest in self._destinations]
+        return [
+            _candidate(d, self._models.get(d.base_url, {})) for d in self._destinations
+        ]
 
     def health(self, base_url: str) -> CandidateHealth:
         """Health record for a candidate identity; the neutral default
@@ -350,23 +338,25 @@ class DestinationRegistry:
         self._require_candidate(base_url)
         self._health[base_url] = health
 
-    def update_models(self, base_url: str,
-                      models: Mapping[str, Mapping]) -> dict[str, dict]:
+    def update_models(
+        self, base_url: str, models: Mapping[str, Mapping]
+    ) -> dict[str, dict]:
         """Refresh a candidate's known model set from probe results.
         The probed set REPLACES the known set - a model absent from it
         is dropped (no stale leakage) - and per-model hints merge per
         key (later wins), so probed model IDs keep any previously
         recorded capability hints. Destinations without a known-model
-        entry get one (probing fills static-only candidates). Returns
+        entry get one (the first successful probe creates it). Returns
         a fresh copy of the resulting set. Call on the event loop.
         Unknown candidate identities are refused."""
         self._require_candidate(base_url)
-        target = self._attached.setdefault(base_url, {})
-        for model_id, hints in models.items():
-            target.setdefault(model_id, {}).update(hints)
-        for model_id in [m for m in target if m not in models]:
-            del target[model_id]
-        return {model_id: dict(hints) for model_id, hints in target.items()}
+        known = self._models.setdefault(base_url, {})
+        for model, hints in models.items():
+            known.setdefault(model, {}).update(hints)
+        for model in tuple(known):
+            if model not in models:
+                del known[model]
+        return {model: dict(hints) for model, hints in known.items()}
 
     def _require_candidate(self, base_url: str) -> None:
         """Fail fast on an unknown candidate identity (every candidate
@@ -388,14 +378,6 @@ def is_demoted(registry: DestinationRegistry, base_url: str) -> bool:
     return registry.health(base_url).state == HEALTH_DEAD
 
 
-def _serves(models: Mapping[str, dict], presented_model: str,
-            groups: Mapping[str, str]) -> bool:
-    """True when >=1 known model maps to the presented name
-    (unmapped destination IDs pass through under their own ID)."""
-    return any(map_model(model_id, groups) == presented_model
-               for model_id in models)
-
-
 def failover_eligible(exc: BaseException) -> bool:
     """Failover decision: ONLY pre-send connection failures may
     failover - httpx ``ConnectError`` (refused/DNS) and
@@ -408,8 +390,10 @@ def failover_eligible(exc: BaseException) -> bool:
 def all_candidates_failed_body() -> dict:
     """503 OpenAI-style error body (all-down rule) for when every
     candidate failed at connect level. Never a fabricated 200/SSE."""
-    return {"error": {
-        "message": "no destination available: all candidates failed "
-                   "to connect",
-        "type": "server_error",
-        "code": "all_candidates_unreachable"}}
+    return {
+        "error": {
+            "message": "no destination available: all candidates failed to connect",
+            "type": "server_error",
+            "code": "all_candidates_unreachable",
+        }
+    }

@@ -16,65 +16,58 @@ class JsoncError(ValueError):
     """Malformed JSONC input (unterminated comment or string literal)."""
 
 
-def _line_of(text: str, offset: int) -> int:
-    return text.count("\n", 0, offset) + 1
+def _line(text: str, position: int) -> int:
+    return text.count("\n", 0, position) + 1
 
 
-def loads(text: str):
+def loads(text: str):  # noqa: PLR0912 -- the branches ARE the JSONC grammar cases
     """Parse JSONC ``text``; raises :class:`JsoncError` or
     :class:`json.JSONDecodeError` on malformed input."""
-    out: list[str] = []
-    in_string = False
-    string_line = 0
-    pending_comma: int | None = None  # index in out of a maybe-trailing ","
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                out.append(ch)
-                out.append(text[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_string = False
-            out.append(ch)
+    out = []
+    quoted = False
+    open_line = 0
+    trailing = None  # index in out of a maybe-trailing ","
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if quoted:
+            out.append(char)
+            if char == "\\" and i + 1 < len(text):
+                i += 1
+                out.append(text[i])
+            elif char == '"':
+                quoted = False
             i += 1
             continue
-        if ch == '"':
-            in_string = True
-            string_line = _line_of(text, i)
-            pending_comma = None
-            out.append(ch)
+        if char == '"':
+            quoted, open_line, trailing = True, _line(text, i), None
+            out.append(char)
             i += 1
         elif text.startswith("//", i):
-            while i < n and text[i] != "\n":
+            while i < len(text) and text[i] != "\n":
                 i += 1
         elif text.startswith("/*", i):
             end = text.find("*/", i + 2)
             if end < 0:
                 raise JsoncError(
-                    f"unterminated block comment starting at line "
-                    f"{_line_of(text, i)}")
+                    f"unterminated block comment starting at line {_line(text, i)}"
+                )
             i = end + 2
-        elif ch == ",":
-            pending_comma = len(out)
-            out.append(ch)
+        elif char == ",":
+            trailing = len(out)
+            out.append(char)
             i += 1
-        elif ch in "}]":
-            if pending_comma is not None:
-                del out[pending_comma]
-                pending_comma = None
-            out.append(ch)
-            i += 1
-        elif ch in " \t\r\n":
-            out.append(ch)
+        elif char in "]}":
+            if trailing is not None:
+                del out[trailing]
+                trailing = None
+            out.append(char)
             i += 1
         else:
-            pending_comma = None
-            out.append(ch)
+            if char not in " \t\r\n":
+                trailing = None
+            out.append(char)
             i += 1
-    if in_string:
-        raise JsoncError(
-            f"unterminated string literal opened at line {string_line}")
+    if quoted:
+        raise JsoncError(f"unterminated string literal opened at line {open_line}")
     return json.loads("".join(out))

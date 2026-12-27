@@ -16,12 +16,16 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
+from typing import ClassVar
 
 import httpx
 import pytest
 import uvicorn
+from asgi_body import read_asgi_body
 from httpx import ASGITransport
 from starlette.requests import Request
+from test_gateway_mapping import MINIMAL
+from test_gateway_mapping import write_config as write_base_config
 
 from reallms_gateway.config import ConfigError, load_config
 from reallms_gateway.gateway.adapter import send_chat
@@ -38,9 +42,6 @@ from reallms_gateway.gateway.upstream import (
     create_gateway_app,
 )
 
-from asgi_body import read_asgi_body
-from test_gateway_mapping import MINIMAL, write_config as write_base_config
-
 
 async def run_until(predicate, *, timeout=3.0):
     """Predicate polling at 1ms; never fixed-sleep timing."""
@@ -51,6 +52,7 @@ async def run_until(predicate, *, timeout=3.0):
             raise AssertionError("timed out waiting for condition")
         await asyncio.sleep(0.001)
 
+
 GATEWAY_KEY = "gw-global-secret"
 OVERRIDE_KEY = "gw-override-secret"
 DEST_A_KEY = "dest-a-secret"
@@ -58,11 +60,13 @@ DEST_B_KEY = "dest-b-secret"
 
 DEST = "http://dest.invalid:8082"
 QWEN_PROVIDERS = {
-    "p1": {"base_url": f"{DEST}/v1",
-           "models": {
-               "Qwen4-35B-A3B": {"context": 8192, "reasoning": True},
-               "plain": {},
-           }},
+    "p1": {
+        "base_url": f"{DEST}/v1",
+        "models": {
+            "Qwen4-35B-A3B": {"context": 8192, "reasoning": True},
+            "plain": {},
+        },
+    },
 }
 
 
@@ -70,37 +74,44 @@ def _echo_handler(request: httpx.Request) -> httpx.Response:
     body = json.loads(request.content)
     return httpx.Response(
         200,
-        content=json.dumps({
-            "id": "cmpl-1", "object": "chat.completion",
-            "model": body.get("model"),
-            "choices": [{"index": 0,
-                         "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-        }).encode(),
-        headers={"content-type": "application/json"})
+        content=json.dumps(
+            {
+                "id": "cmpl-1",
+                "object": "chat.completion",
+                "model": body.get("model"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ).encode(),
+        headers={"content-type": "application/json"},
+    )
 
 
-def app_for(providers=None, groups=None, *, registry=None,
-            handler=_echo_handler, **kwargs):
+def app_for(
+    providers=None, groups=None, *, registry=None, handler=_echo_handler, **kwargs
+):
     """Gateway app over the standard single destination + providers."""
     if registry is None:
-        registry = DestinationRegistry(
-            [Destination(id="d1", base_url=DEST)])
-    for entry in (providers if providers is not None
-                  else QWEN_PROVIDERS).values():
-        registry.update_models(ingested_origin(entry["base_url"]),
-                               entry["models"])
+        registry = DestinationRegistry([Destination(id="d1", base_url=DEST)])
+    for entry in (providers if providers is not None else QWEN_PROVIDERS).values():
+        registry.update_models(ingested_origin(entry["base_url"]), entry["models"])
     # The presented view enumerates from registry candidates only
     # (the seeded model sets feed it).
     return create_gateway_app(
         registry,
         groups if groups is not None else {"qwen4": "qwen4*"},
-        transport=httpx.MockTransport(handler), **kwargs)
+        transport=httpx.MockTransport(handler),
+        **kwargs,
+    )
 
 
 def client_for(app) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=ASGITransport(app=app),
-                             base_url="http://gw")
+    return httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://gw")
 
 
 def bearer(key: str) -> dict:
@@ -125,10 +136,13 @@ def test_gateway_defaults(tmp_path):
 
 
 def test_gateway_timeout_knobs(tmp_path):
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 connect_timeout_seconds = 2.5
 inference_read_timeout_seconds = 60
 """
+    )
     config = load_config(write_base_config(tmp_path, text))
     assert config.gateway_connect_timeout_seconds == 2.5
     assert config.gateway_inference_read_timeout_seconds == 60.0
@@ -143,13 +157,16 @@ def test_gateway_timeout_rejects_non_positive(tmp_path):
 def test_gateway_upstream_credentials_loaded(tmp_path):
     (tmp_path / "gw-global.key").write_text("\n\n  global secret \nOTHER\n")
     (tmp_path / "gw-override.key").write_text("override secret\n")
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 [gateway.upstream]
 api_key_file = "gw-global.key"
 
 [gateway.upstream.model_keys]
 qwen4 = "gw-override.key"
 """
+    )
     config = load_config(write_base_config(tmp_path, text))
     # first nonblank line, existing secret discipline
     assert config.gateway_upstream_api_key == "global secret"
@@ -161,20 +178,26 @@ qwen4 = "gw-override.key"
 
 
 def test_gateway_upstream_missing_key_file_fails(tmp_path):
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 [gateway.upstream]
 api_key_file = "nope.key"
 """
-    with pytest.raises(ConfigError, match="nope.key"):
+    )
+    with pytest.raises(ConfigError, match=r"nope.key"):
         load_config(write_base_config(tmp_path, text))
 
 
 def test_gateway_upstream_inline_key_rejected(tmp_path):
     # secrets from files only: an inline key is an unknown option
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 [gateway.upstream]
 api_key = "inline-secret"
 """
+    )
     with pytest.raises(ConfigError, match="api_key"):
         load_config(write_base_config(tmp_path, text))
 
@@ -190,11 +213,11 @@ def test_gateway_non_loopback_keyless_loads_with_warning(tmp_path, caplog):
     assert config.gateway_upstream_api_key is None
     assert any(r.levelname == "WARNING" for r in caplog.records)
     # overrides alone are accepted too (the old rule refused them).
-    text = base + "\n[gateway.upstream.model_keys]\nqwen4 = \"ov.key\"\n"
+    text = base + '\n[gateway.upstream.model_keys]\nqwen4 = "ov.key"\n'
     config = load_config(write_base_config(tmp_path, text))
     assert config.gateway_model_keys == {"qwen4": "ov"}
     # the global key still loads exactly as before.
-    text = base + "\n[gateway.upstream]\napi_key_file = \"gw.key\"\n"
+    text = base + '\n[gateway.upstream]\napi_key_file = "gw.key"\n'
     config = load_config(write_base_config(tmp_path, text))
     assert config.gateway_upstream_api_key == "gw"
 
@@ -227,14 +250,18 @@ async def test_models_listing_shape_and_additive_fields():
 
 
 async def test_models_union_view_from_candidate_model_sets():
-    registry = DestinationRegistry([
-        Destination(id="d1", base_url="http://d1.invalid:1", priority=0),
-        Destination(id="d2", base_url="http://d2.invalid:2", priority=1),
-    ])
-    registry.update_models("http://d1.invalid:1", {
-        "Qwen4-35B": {"context": 8192, "reasoning": True}})
-    registry.update_models("http://d2.invalid:2", {
-        "qwen4-mini": {}, "standalone": {"context": 4096}})
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1", priority=0),
+            Destination(id="d2", base_url="http://d2.invalid:2", priority=1),
+        ]
+    )
+    registry.update_models(
+        "http://d1.invalid:1", {"Qwen4-35B": {"context": 8192, "reasoning": True}}
+    )
+    registry.update_models(
+        "http://d2.invalid:2", {"qwen4-mini": {}, "standalone": {"context": 4096}}
+    )
     app = create_gateway_app(registry, {"qwen4": "qwen4*"})
     async with client_for(app) as client:
         r = await client.get("/v1/models")
@@ -254,17 +281,18 @@ async def test_models_listed_in_candidate_order_not_ingestion_order():
     # ingestion-order base (providers parameter) is GONE; coverage is
     # IDENTICAL (every provider model seeds a destination model set via
     # attach), only the list ORDER changes deterministically.
-    registry = DestinationRegistry([
-        Destination(id="d1", base_url="http://d1.invalid:1", priority=0),
-        Destination(id="d2", base_url="http://d2.invalid:2", priority=1),
-    ])
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1", priority=0),
+            Destination(id="d2", base_url="http://d2.invalid:2", priority=1),
+        ]
+    )
     # a merged endpoint: appended AFTER the declared ones (merge flow)
     registry.register(Destination(id="m1", base_url="http://m1.invalid:3"))
     # seed order deliberately DIFFERS from candidate order: the OLD
     # view listed m1's models FIRST (seed order).
     registry.update_models("http://m1.invalid:3", {"merge-only": {}})
-    registry.update_models("http://d1.invalid:1",
-                           {"Qwen4-A": {"context": 8192}})
+    registry.update_models("http://d1.invalid:1", {"Qwen4-A": {"context": 8192}})
     registry.update_models("http://d2.invalid:2", {"Qwen4-B": {}})
     app = create_gateway_app(registry, {"qwen4": "qwen4*"})
     async with client_for(app) as client:
@@ -282,8 +310,7 @@ async def test_models_listed_in_candidate_order_not_ingestion_order():
 async def test_models_gated_by_global_key_only():
     # listing is gated by the GLOBAL key only when configured;
     # overrides gate chat completions, not the listing
-    app = app_for(global_api_key=GATEWAY_KEY,
-                  model_keys={"qwen4": OVERRIDE_KEY})
+    app = app_for(global_api_key=GATEWAY_KEY, model_keys={"qwen4": OVERRIDE_KEY})
     async with client_for(app) as client:
         r = await client.get("/v1/models")
         assert r.status_code == 401
@@ -315,39 +342,44 @@ async def test_global_key_matrix():
     async with client_for(app) as client:
         r = await client.post("/v1/chat/completions", json=chat())
         assert r.status_code == 401  # missing credential
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers=bearer("wrong-key"))
+        r = await client.post(
+            "/v1/chat/completions", json=chat(), headers=bearer("wrong-key")
+        )
         assert r.status_code == 401  # invalid credential
         r = await client.post(  # no Bearer scheme
-            "/v1/chat/completions", json=chat(),
-            headers={"Authorization": GATEWAY_KEY})
+            "/v1/chat/completions", json=chat(), headers={"Authorization": GATEWAY_KEY}
+        )
         assert r.status_code == 401
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers=bearer(GATEWAY_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=chat(), headers=bearer(GATEWAY_KEY)
+        )
         assert r.status_code == 200
 
 
 async def test_override_replaces_global_key():
-    app = app_for(global_api_key=GATEWAY_KEY,
-                  model_keys={"qwen4": OVERRIDE_KEY})
+    app = app_for(global_api_key=GATEWAY_KEY, model_keys={"qwen4": OVERRIDE_KEY})
     async with client_for(app) as client:
         # overridden model: the global key is NOT valid for it
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers=bearer(GATEWAY_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=chat(), headers=bearer(GATEWAY_KEY)
+        )
         assert r.status_code == 401
         r = await client.post("/v1/chat/completions", json=chat())
         assert r.status_code == 401
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers=bearer(OVERRIDE_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=chat(), headers=bearer(OVERRIDE_KEY)
+        )
         assert r.status_code == 200
         # model WITHOUT an override: the global key is valid there;
         # the override key is not
         other = chat("plain")
-        r = await client.post("/v1/chat/completions", json=other,
-                              headers=bearer(GATEWAY_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=other, headers=bearer(GATEWAY_KEY)
+        )
         assert r.status_code == 200
-        r = await client.post("/v1/chat/completions", json=other,
-                              headers=bearer(OVERRIDE_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=other, headers=bearer(OVERRIDE_KEY)
+        )
         assert r.status_code == 401
 
 
@@ -357,9 +389,13 @@ async def test_401_body_shape():
         r = await client.post("/v1/chat/completions", json=chat())
     assert r.status_code == 401
     # Error-body shape mirrored exactly
-    assert r.json() == {"error": {
-        "code": 401, "message": "missing or invalid API key",
-        "type": "authentication_error"}}
+    assert r.json() == {
+        "error": {
+            "code": 401,
+            "message": "missing or invalid API key",
+            "type": "authentication_error",
+        }
+    }
 
 
 async def test_constant_time_bytes_compare(monkeypatch):
@@ -376,21 +412,22 @@ async def test_constant_time_bytes_compare(monkeypatch):
         # non-ASCII wire bytes: a clean 401, never a 500 (pin:
         # compare_digest on non-ASCII str raises TypeError)
         r = await client.post(
-            "/v1/chat/completions", json=chat(),
-            headers={"Authorization": b"Bearer caf\xc3\xa9"})
+            "/v1/chat/completions",
+            json=chat(),
+            headers={"Authorization": b"Bearer caf\xc3\xa9"},
+        )
         assert r.status_code == 401
     assert calls  # the constant-time compare is actually used
-    assert all(isinstance(a, bytes) and isinstance(b, bytes)
-               for a, b in calls)
+    assert all(isinstance(a, bytes) and isinstance(b, bytes) for a, b in calls)
 
 
 async def test_secrets_absent_from_logs(caplog):
-    app = app_for(global_api_key=GATEWAY_KEY,
-                  model_keys={"qwen4": OVERRIDE_KEY})
+    app = app_for(global_api_key=GATEWAY_KEY, model_keys={"qwen4": OVERRIDE_KEY})
     caplog.set_level(logging.DEBUG)
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", json=chat(),
-                              headers=bearer(OVERRIDE_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=chat(), headers=bearer(OVERRIDE_KEY)
+        )
         assert r.status_code == 200
     text = caplog.text
     assert GATEWAY_KEY not in text
@@ -403,12 +440,22 @@ async def test_secrets_absent_from_logs(caplog):
 async def test_destination_keys_not_cross_forwarded(tmp_path):
     (tmp_path / "dest-a.key").write_text(f"{DEST_A_KEY}\n")
     (tmp_path / "dest-b.key").write_text(f"{DEST_B_KEY}\n")
-    registry = DestinationRegistry([
-        Destination(id="a", base_url="http://a.invalid:1", priority=0,
-                    api_key_file=tmp_path / "dest-a.key"),
-        Destination(id="b", base_url="http://b.invalid:2", priority=1,
-                    api_key_file=tmp_path / "dest-b.key"),
-    ])
+    registry = DestinationRegistry(
+        [
+            Destination(
+                id="a",
+                base_url="http://a.invalid:1",
+                priority=0,
+                api_key_file=tmp_path / "dest-a.key",
+            ),
+            Destination(
+                id="b",
+                base_url="http://b.invalid:2",
+                priority=1,
+                api_key_file=tmp_path / "dest-b.key",
+            ),
+        ]
+    )
     registry.update_models("http://a.invalid:1", {"m1": {}})
     registry.update_models("http://b.invalid:2", {"m1": {}})
     seen = []
@@ -420,16 +467,19 @@ async def test_destination_keys_not_cross_forwarded(tmp_path):
             raise httpx.ConnectError("connection refused", request=request)
         return httpx.Response(
             200,
-            content=json.dumps({"id": "c", "object": "chat.completion",
-                                "model": "m1", "choices": []}).encode(),
-            headers={"content-type": "application/json"})
+            content=json.dumps(
+                {"id": "c", "object": "chat.completion", "model": "m1", "choices": []}
+            ).encode(),
+            headers={"content-type": "application/json"},
+        )
 
-    app = create_gateway_app(registry, {},
-                             global_api_key=GATEWAY_KEY,
-                             transport=httpx.MockTransport(handler))
+    app = create_gateway_app(
+        registry, {}, global_api_key=GATEWAY_KEY, transport=httpx.MockTransport(handler)
+    )
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions", json=chat("m1"),
-                              headers=bearer(GATEWAY_KEY))
+        r = await client.post(
+            "/v1/chat/completions", json=chat("m1"), headers=bearer(GATEWAY_KEY)
+        )
     assert r.status_code == 200
     assert len(seen) == 2
     # each destination received ITS OWN key only - never the frontend key,
@@ -457,8 +507,7 @@ async def test_all_candidates_unreachable_is_503():
         # the registry's 503 body, never a fabricated success
         assert r.json() == all_candidates_failed_body()
         # stream mode: 503 JSON, never a fabricated 200/SSE
-        r2 = await client.post("/v1/chat/completions",
-                               json=chat(stream=True))
+        r2 = await client.post("/v1/chat/completions", json=chat(stream=True))
         assert r2.status_code == 503
         assert "text/event-stream" not in r2.headers.get("content-type", "")
         assert r2.json() == all_candidates_failed_body()
@@ -469,20 +518,21 @@ async def test_unknown_model_is_still_attempted_then_503():
     # attempted; with no destination accepting it -> 503 (never 200)
     app = app_for()
     async with client_for(app) as client:
-        r = await client.post("/v1/chat/completions",
-                              json=chat("nosuchmodel"))
+        r = await client.post("/v1/chat/completions", json=chat("nosuchmodel"))
     assert r.status_code == 503
     assert r.json() == all_candidates_failed_body()
 
 
-ERROR_BYTES = (b'{"error": {"message": "rate limited", '
-               b'"type": "rate_limit_error", "code": 429}}')
+ERROR_BYTES = (
+    b'{"error": {"message": "rate limited", "type": "rate_limit_error", "code": 429}}'
+)
 
 
 async def test_destination_http_error_relayed_verbatim():
     def limited(request):
-        return httpx.Response(429, content=ERROR_BYTES,
-                              headers={"content-type": "application/json"})
+        return httpx.Response(
+            429, content=ERROR_BYTES, headers={"content-type": "application/json"}
+        )
 
     app = app_for(handler=limited)
     async with client_for(app) as client:
@@ -492,8 +542,7 @@ async def test_destination_http_error_relayed_verbatim():
         assert r.content == ERROR_BYTES
         assert r.headers["content-type"] == "application/json"
         # stream mode: same verbatim relay, no fabricated SSE
-        r2 = await client.post("/v1/chat/completions",
-                               json=chat(stream=True))
+        r2 = await client.post("/v1/chat/completions", json=chat(stream=True))
         assert r2.status_code == 429
         assert r2.content == ERROR_BYTES
 
@@ -504,11 +553,12 @@ async def test_destination_http_error_relayed_verbatim():
 async def post_stream_raw(app, payload: dict) -> bytes:
     """POST a streaming chat request, assert 200, return the raw
     response bytes (shared by the stream-termination tests)."""
-    async with client_for(app) as client:
-        async with client.stream(
-                "POST", "/v1/chat/completions", json=payload) as r:
-            assert r.status_code == 200
-            return b"".join([c async for c in r.aiter_bytes()])
+    async with (
+        client_for(app) as client,
+        client.stream("POST", "/v1/chat/completions", json=payload) as r,
+    ):
+        assert r.status_code == 200
+        return b"".join([c async for c in r.aiter_bytes()])
 
 
 def _read_timeout_handler(request: httpx.Request) -> httpx.Response:
@@ -541,14 +591,17 @@ async def test_destination_read_timeout_maps_to_504():
     async with client_for(app) as client:
         r = await client.post("/v1/chat/completions", json=chat())
     assert r.status_code == 504
-    assert r.json() == {"error": {"code": 504,
-                                  "message": "destination response timed out",
-                                  "type": "server_error"}}
+    assert r.json() == {
+        "error": {
+            "code": 504,
+            "message": "destination response timed out",
+            "type": "server_error",
+        }
+    }
     # stream mode BEFORE headers: the same mapped error, never a
     # fabricated 200/SSE (send_chat raises before the iterator exists)
     async with client_for(app) as client:
-        r2 = await client.post("/v1/chat/completions",
-                               json=chat(stream=True))
+        r2 = await client.post("/v1/chat/completions", json=chat(stream=True))
     assert r2.status_code == 504
     assert r2.json()["error"]["code"] == 504
 
@@ -558,9 +611,13 @@ async def test_destination_transport_error_maps_to_502():
     async with client_for(app) as client:
         r = await client.post("/v1/chat/completions", json=chat())
     assert r.status_code == 502
-    assert r.json() == {"error": {"code": 502,
-                                  "message": "destination transport failure",
-                                  "type": "server_error"}}
+    assert r.json() == {
+        "error": {
+            "code": 502,
+            "message": "destination transport failure",
+            "type": "server_error",
+        }
+    }
 
 
 async def test_mid_stream_transport_failure_terminates_with_error_frame():
@@ -572,15 +629,17 @@ async def test_mid_stream_transport_failure_terminates_with_error_frame():
             200,
             stream=_FailingStream(
                 [b'data: {"choices": []}\n\n'],
-                httpx.ReadTimeout("read timed out", request=request)),
-            headers={"content-type": "text/event-stream"})
+                httpx.ReadTimeout("read timed out", request=request),
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
 
     app = app_for(handler=failing)
     raw = await post_stream_raw(app, chat(stream=True))
     # the model-less data line relays byte-exact, then the error frame
     data_lines = [ln for ln in raw.split(b"\n") if ln.startswith(b"data: ")]
     assert data_lines[0] == b'data: {"choices": []}'
-    frame = json.loads(data_lines[-1][len(b"data: "):])
+    frame = json.loads(data_lines[-1][len(b"data: ") :])
     assert frame["error"]["code"] == 504
     assert frame["error"]["type"] == "server_error"
 
@@ -596,17 +655,21 @@ async def test_mid_stream_502_variant_frame_payload():
             200,
             stream=_FailingStream(
                 [b'data: {"choices": []}\n\n'],
-                httpx.ReadError("connection reset", request=request)),
-            headers={"content-type": "text/event-stream"})
+                httpx.ReadError("connection reset", request=request),
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
 
     app = app_for(handler=failing)
     raw = await post_stream_raw(app, chat(stream=True))
     data_lines = [ln for ln in raw.split(b"\n") if ln.startswith(b"data: ")]
     assert data_lines[0] == b'data: {"choices": []}'
-    frame = json.loads(data_lines[-1][len(b"data: "):])
-    assert frame["error"] == {"code": 502,
-                              "message": "destination transport failure",
-                              "type": "server_error"}
+    frame = json.loads(data_lines[-1][len(b"data: ") :])
+    assert frame["error"] == {
+        "code": 502,
+        "message": "destination transport failure",
+        "type": "server_error",
+    }
 
 
 async def test_unknown_route_is_404():
@@ -637,8 +700,7 @@ async def test_auto_docs_routes_are_not_served():
     # served unauthenticated in ALL modes, outside the Host guard).
     app = app_for()
     async with client_for(app) as client:
-        for path in ("/docs", "/docs/oauth2-redirect", "/redoc",
-                     "/openapi.json"):
+        for path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"):
             r = await client.get(path)
             assert r.status_code == 404, path
 
@@ -651,7 +713,8 @@ async def test_missing_destination_key_file_is_503_never_raw_500(tmp_path):
     key = tmp_path / "dest.key"
     key.write_text("DEST-SECRET\n")
     registry = DestinationRegistry(
-        [Destination(id="d1", base_url=DEST, api_key_file=key)])
+        [Destination(id="d1", base_url=DEST, api_key_file=key)]
+    )
     app = app_for(registry=registry)
     key.unlink()  # the operator deletes the file mid-run
     async with client_for(app) as client:
@@ -663,8 +726,7 @@ async def test_missing_destination_key_file_is_503_never_raw_500(tmp_path):
     assert str(tmp_path) not in r.text  # no paths leak into the body
     # streaming mode: the same mapped error, never a dead stream
     async with client_for(app) as client:
-        r2 = await client.post("/v1/chat/completions",
-                               json=chat(stream=True))
+        r2 = await client.post("/v1/chat/completions", json=chat(stream=True))
     assert r2.status_code == 503
     assert r2.json()["error"]["code"] == 503
 
@@ -675,13 +737,13 @@ async def test_missing_destination_key_file_is_503_never_raw_500(tmp_path):
 # raises RecursionError. The REQUEST side already catches it; the
 # response side must not let it escape (raw 500 /
 # dead stream) - an unparseable body is relayed verbatim.
-DEEP_JSON = (b'{"model": "m", "x": ' + b"[" * 50_000
-             + b"]" * 50_000 + b"}")
+DEEP_JSON = b'{"model": "m", "x": ' + b"[" * 50_000 + b"]" * 50_000 + b"}"
 
 
 def _deep_handler(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, content=DEEP_JSON,
-                          headers={"content-type": "application/json"})
+    return httpx.Response(
+        200, content=DEEP_JSON, headers={"content-type": "application/json"}
+    )
 
 
 class _FixedStream(httpx.AsyncByteStream):
@@ -709,8 +771,10 @@ async def test_deep_nested_sse_line_passes_through_byte_exact():
 
     def deep_stream(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            200, stream=_FixedStream([deep_line, b"data: [DONE]\n\n"]),
-            headers={"content-type": "text/event-stream"})
+            200,
+            stream=_FixedStream([deep_line, b"data: [DONE]\n\n"]),
+            headers={"content-type": "text/event-stream"},
+        )
 
     app = app_for(handler=deep_stream)
     raw = await post_stream_raw(app, chat(stream=True))
@@ -724,7 +788,7 @@ async def test_deep_nested_sse_line_passes_through_byte_exact():
 class _SpyClient(httpx.AsyncClient):
     """Records the timeout the adapter builds the client with."""
 
-    captured: dict = {}
+    captured: ClassVar[dict] = {}
 
     def __init__(self, *args, **kwargs):
         type(self).captured = {"timeout": kwargs.get("timeout")}
@@ -733,26 +797,37 @@ class _SpyClient(httpx.AsyncClient):
 
 def _single_candidate() -> Candidate:
     """The one candidate under test for the adapter timeout wiring."""
-    return Candidate(base_url="http://x.invalid",
-                     request_url="http://x.invalid/v1",
-                     models={}, source="d",
-                     destination=Destination(id="d",
-                                             base_url="http://x.invalid"))
+    return Candidate(
+        base_url="http://x.invalid",
+        request_url="http://x.invalid/v1",
+        models={},
+        source="d",
+        destination=Destination(id="d", base_url="http://x.invalid"),
+    )
 
 
 async def test_adapter_default_timeout_unchanged(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _SpyClient)
-    await send_chat([_single_candidate()], {"model": "m"}, stream=False,
-                    transport=httpx.MockTransport(_echo_handler))
+    await send_chat(
+        [_single_candidate()],
+        {"model": "m"},
+        stream=False,
+        transport=httpx.MockTransport(_echo_handler),
+    )
     # not supplied -> current behavior (fixed 60s) exactly
     assert _SpyClient.captured["timeout"] == 60.0
 
 
 async def test_adapter_timeout_params_build_httpx_timeout(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _SpyClient)
-    await send_chat([_single_candidate()], {"model": "m"}, stream=False,
-                    transport=httpx.MockTransport(_echo_handler),
-                    connect_timeout=1.5, read_timeout=2.5)
+    await send_chat(
+        [_single_candidate()],
+        {"model": "m"},
+        stream=False,
+        transport=httpx.MockTransport(_echo_handler),
+        connect_timeout=1.5,
+        read_timeout=2.5,
+    )
     timeout = _SpyClient.captured["timeout"]
     assert isinstance(timeout, httpx.Timeout)
     assert timeout.connect == 1.5
@@ -766,20 +841,31 @@ async def test_adapter_timeout_params_build_httpx_timeout(monkeypatch):
 def _recording_send_chat(recorded: dict):
     """A send_chat stand-in that records the timeout kwargs it was
     called with and answers with a minimal JSON completion."""
-    async def fake_send_chat(candidates, body, *, stream, transport=None,
-                             connect_timeout=None, read_timeout=None):
+
+    async def fake_send_chat(  # noqa: PLR0913 -- the stand-in mirrors send_chat's signature exactly
+        candidates,
+        body,
+        *,
+        stream,
+        transport=None,
+        connect_timeout=None,
+        read_timeout=None,
+    ):
         recorded["connect"] = connect_timeout
         recorded["read"] = read_timeout
-        return (httpx.Response(200, json={"model": body["model"],
-                                          "choices": []}),
-                candidates[0])
+        return (
+            httpx.Response(200, json={"model": body["model"], "choices": []}),
+            candidates[0],
+        )
+
     return fake_send_chat
 
 
 async def test_app_wires_timeout_defaults_to_send_chat(monkeypatch):
     recorded = {}
-    monkeypatch.setattr("reallms_gateway.gateway.upstream.send_chat",
-                        _recording_send_chat(recorded))
+    monkeypatch.setattr(
+        "reallms_gateway.gateway.upstream.send_chat", _recording_send_chat(recorded)
+    )
     app = app_for()
     async with client_for(app) as client:
         r = await client.post("/v1/chat/completions", json=chat())
@@ -790,10 +876,10 @@ async def test_app_wires_timeout_defaults_to_send_chat(monkeypatch):
 
 async def test_app_wires_configured_timeouts_to_send_chat(monkeypatch):
     recorded = {}
-    monkeypatch.setattr("reallms_gateway.gateway.upstream.send_chat",
-                        _recording_send_chat(recorded))
-    app = app_for(connect_timeout_seconds=7.0,
-                  inference_read_timeout_seconds=9.0)
+    monkeypatch.setattr(
+        "reallms_gateway.gateway.upstream.send_chat", _recording_send_chat(recorded)
+    )
+    app = app_for(connect_timeout_seconds=7.0, inference_read_timeout_seconds=9.0)
     async with client_for(app) as client:
         r = await client.post("/v1/chat/completions", json=chat())
     assert r.status_code == 200
@@ -824,61 +910,107 @@ class BareDestination:
                 parsed = json.loads(body)
             except ValueError:
                 parsed = None
-        self.requests.append({"method": method, "path": path,
-                              "json": parsed})
+        self.requests.append({"method": method, "path": path, "json": parsed})
         if method == "GET" and path == "/v1/models":
-            await _asgi_json(send, {"object": "list", "data": [
-                {"id": self.model_id, "object": "model", "created": 0,
-                 "owned_by": "bare"}]})
-        elif (method == "POST" and path == "/v1/chat/completions"
-                and isinstance(parsed, dict)):
+            await _asgi_json(
+                send,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self.model_id,
+                            "object": "model",
+                            "created": 0,
+                            "owned_by": "bare",
+                        }
+                    ],
+                },
+            )
+        elif (
+            method == "POST"
+            and path == "/v1/chat/completions"
+            and isinstance(parsed, dict)
+        ):
             await self._chat(send, parsed)
         else:
             # lifecycle endpoints and everything else: 404
-            await _asgi_json(send, {"error": {
-                "code": 404, "message": "unknown route",
-                "type": "invalid_request_error"}}, status=404)
+            await _asgi_json(
+                send,
+                {
+                    "error": {
+                        "code": 404,
+                        "message": "unknown route",
+                        "type": "invalid_request_error",
+                    }
+                },
+                status=404,
+            )
 
     async def _chat(self, send, parsed) -> None:
         model = parsed.get("model")
         if parsed.get("stream"):
-            await send({"type": "http.response.start", "status": 200,
-                        "headers": [(b"content-type",
-                                     b"text/event-stream")]})
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/event-stream")],
+                }
+            )
             for chunk in (
-                    b'data: {"model": "' + model.encode()
-                    + b'", "choices": [{"delta": {"content": "Hi"}}]}\n\n',
-                    b"data: [DONE]\n\n"):
-                await send({"type": "http.response.body", "body": chunk,
-                            "more_body": True})
-            await send({"type": "http.response.body", "body": b"",
-                        "more_body": False})
+                b'data: {"model": "'
+                + model.encode()
+                + b'", "choices": [{"delta": {"content": "Hi"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ):
+                await send(
+                    {"type": "http.response.body", "body": chunk, "more_body": True}
+                )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
         else:
-            await _asgi_json(send, {
-                "id": "cmpl-bare", "object": "chat.completion",
-                "model": model,
-                "choices": [{"index": 0,
-                             "message": {"role": "assistant",
-                                         "content": "ok"},
-                             "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1,
-                          "total_tokens": 2}})
+            await _asgi_json(
+                send,
+                {
+                    "id": "cmpl-bare",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                },
+            )
 
 
 async def _asgi_json(send, payload, status: int = 200) -> None:
     body = json.dumps(payload).encode()
-    await send({"type": "http.response.start", "status": status,
-                "headers": [(b"content-type", b"application/json")]})
-    await send({"type": "http.response.body", "body": body,
-                "more_body": False})
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
 @asynccontextmanager
 async def serve_asgi(app, *, interface: str | None = None):
     """uvicorn on an ephemeral loopback port, in-process (
     real sockets, deterministic startup, no threads)."""
-    options = {"host": "127.0.0.1", "port": 0, "log_level": "warning",
-               "lifespan": "off"}
+    options = {
+        "host": "127.0.0.1",
+        "port": 0,
+        "log_level": "warning",
+        "lifespan": "off",
+    }
     if interface is not None:
         options["interface"] = interface
     server = uvicorn.Server(uvicorn.Config(app, **options))
@@ -892,69 +1024,76 @@ async def serve_asgi(app, *, interface: str | None = None):
         await task
 
 
-async def test_e2e_bare_destination_without_lifecycle_serves_end_to_end(
-        tmp_path):
+async def test_e2e_bare_destination_without_lifecycle_serves_end_to_end(tmp_path):
     dest = BareDestination()
     async with serve_asgi(dest, interface="asgi3") as dest_port:
-        text = MINIMAL + f"""
+        text = (
+            MINIMAL
+            + f"""
 [gateway.model_groups]
 qwen4 = "qwen4*"
 
 [gateway.destinations.bare1]
 base_url = "http://127.0.0.1:{dest_port}"
 """
+        )
         config = load_config(write_base_config(tmp_path, text))
         registry = DestinationRegistry(config.destinations.values())
-        registry.update_models(f"http://127.0.0.1:{dest_port}", {
-            "Qwen4-35B-A3B": {"context": 8192, "reasoning": True}})
+        registry.update_models(
+            f"http://127.0.0.1:{dest_port}",
+            {"Qwen4-35B-A3B": {"context": 8192, "reasoning": True}},
+        )
         app = create_gateway_app(registry, config.model_groups)
-        async with serve_asgi(app) as gw_port:
-            async with httpx.AsyncClient(
-                    base_url=f"http://127.0.0.1:{gw_port}",
-                    timeout=httpx.Timeout(30, connect=5)) as client:
-                # presented view with additive capability fields
-                r = await client.get("/v1/models")
+        async with (
+            serve_asgi(app) as gw_port,
+            httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{gw_port}",
+                timeout=httpx.Timeout(30, connect=5),
+            ) as client,
+        ):
+            # presented view with additive capability fields
+            r = await client.get("/v1/models")
+            assert r.status_code == 200
+            listed = {m["id"]: m for m in r.json()["data"]}
+            assert listed["qwen4"]["context_window"] == 8192
+            assert listed["qwen4"]["thinking"] is True
+            # non-streaming chat: request + response model rewrite
+            r = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "qwen4",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert r.status_code == 200
+            assert r.json()["model"] == "qwen4"
+            assert r.json()["choices"][0]["message"]["content"] == "ok"
+            # streaming chat: mixed streaming over real sockets
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={"model": "qwen4", "messages": [], "stream": True},
+            ) as r:
                 assert r.status_code == 200
-                listed = {m["id"]: m for m in r.json()["data"]}
-                assert listed["qwen4"]["context_window"] == 8192
-                assert listed["qwen4"]["thinking"] is True
-                # non-streaming chat: request + response model rewrite
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={"model": "qwen4",
-                          "messages": [{"role": "user", "content": "hi"}]})
-                assert r.status_code == 200
-                assert r.json()["model"] == "qwen4"
-                assert r.json()["choices"][0]["message"]["content"] == "ok"
-                # streaming chat: mixed streaming over real sockets
-                async with client.stream(
-                        "POST", "/v1/chat/completions",
-                        json={"model": "qwen4", "messages": [],
-                              "stream": True}) as r:
-                    assert r.status_code == 200
-                    raw = b"".join([c async for c in r.aiter_bytes()])
-                assert b"data: [DONE]" in raw
-                for line in raw.split(b"\n"):
-                    if line.startswith(b"data: {"):
-                        obj = json.loads(line[len(b"data: "):])
-                        assert obj["model"] == "qwen4"
-                # model-group mapping observable from the client side:
-                # the destination received the mapped model ID
-                chats = [q for q in dest.requests
-                         if q["path"] == "/v1/chat/completions"]
-                assert chats
-                assert all(q["json"]["model"] == "Qwen4-35B-A3B"
-                           for q in chats)
-                # the gateway never touches lifecycle endpoints
-                assert all(q["path"] == "/v1/chat/completions"
-                           for q in dest.requests)
+                raw = b"".join([c async for c in r.aiter_bytes()])
+            assert b"data: [DONE]" in raw
+            for line in raw.split(b"\n"):
+                if line.startswith(b"data: {"):
+                    obj = json.loads(line[len(b"data: ") :])
+                    assert obj["model"] == "qwen4"
+            # model-group mapping observable from the client side:
+            # the destination received the mapped model ID
+            chats = [q for q in dest.requests if q["path"] == "/v1/chat/completions"]
+            assert chats
+            assert all(q["json"]["model"] == "Qwen4-35B-A3B" for q in chats)
+            # the gateway never touches lifecycle endpoints
+            assert all(q["path"] == "/v1/chat/completions" for q in dest.requests)
 
 
 # -- __main__ assembly branch (glue: [gateway] config -> gateway face) ----------
 
 
-async def test_main_gateway_section_serves_gateway_face(monkeypatch,
-                                                        tmp_path):
+async def test_main_gateway_section_serves_gateway_face(monkeypatch, tmp_path):
     """main() serves the gateway face: the app handed to uvicorn.run is
     the assembled gateway (declared destinations + seeded model sets +
     model groups). Verified behaviorally via the presented view."""
@@ -968,7 +1107,9 @@ async def test_main_gateway_section_serves_gateway_face(monkeypatch,
         seen["port"] = port
 
     monkeypatch.setattr("uvicorn.run", fake_run)
-    text = MINIMAL + """
+    text = (
+        MINIMAL
+        + """
 [gateway.model_groups]
 qwen4 = "qwen4*"
 
@@ -976,13 +1117,15 @@ qwen4 = "qwen4*"
 base_url = "http://dest.invalid:8082"
 models = ["m1", "m2"]
 """
+    )
     config_path = write_base_config(tmp_path, text)
     assert entry.main(["--config", str(config_path)]) == 0
     assert seen["host"] == "127.0.0.1"
     # The seeded models are presented at t=0 (no probe ran). Hints
     # come from probes only (advisory), so no capability fields yet.
-    async with httpx.AsyncClient(transport=ASGITransport(app=seen["app"]),
-                                 base_url="http://gw") as client:
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=seen["app"]), base_url="http://gw"
+    ) as client:
         r = await client.get("/v1/models")
     assert r.status_code == 200
     listed = {m["id"]: m for m in r.json()["data"]}

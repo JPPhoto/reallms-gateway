@@ -72,51 +72,40 @@ from reallms_gateway.gateway.registry import (
     normalize_base_url,
 )
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _MIB = 1024 * 1024
-_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-
-logger = logging.getLogger(__name__)
-
-_GATEWAY_DEFAULTS = {
-    # Listen/body knobs.
+_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+# Single source of every [gateway] knob default. The listen/body knobs,
+# the destination-call timeouts, the probe knobs, the degradation and
+# selection policies, the Host-header defense switch, and the logging
+# verbosity all live here; load_config reads them so a knob default is
+# stated exactly once.
+_DEFAULTS = {
     "host": "127.0.0.1",
     "port": 8083,
     "max_request_mib": 16,
     "body_read_timeout_seconds": 30.0,
-    # Destination-call timeouts: failover-friendly connect; generous
-    # inference read.
     "connect_timeout_seconds": 5.0,
     "inference_read_timeout_seconds": 7200.0,
-    # Probe scheduler knobs: advisory probing only (never gates
-    # admission). Two-speed probing: the relaxed heartbeat + the
-    # request-driven top-up staleness gate.
     "probe_timeout_seconds": 5.0,
     "heartbeat_interval_seconds": 300.0,
     "stale_after_seconds": 60.0,
-    # Presented-view degradation: "hide" (default) omits
-    # all-probed-down entries; "error" is the operator opt-in chat
-    # fail-fast.
     "degradation_policy": "hide",
-    # Selection strategy: global default; "precedence" = selection
-    # order verbatim (default pass-through).
     "selection_policy": "precedence",
-    # Host-header defense switch: True keeps the unauthenticated-mode
-    # Host check armed; False turns it off (bridge deployments where
-    # the published Host can never match the socket's address).
     "host_check": True,
-    # Logging verbosity: one of DEBUG, INFO, WARNING, ERROR,
-    # CRITICAL (matched case-insensitively, normalized to uppercase).
     "log_level": "INFO",
 }
-_GATEWAY_OPTIONS = frozenset(_GATEWAY_DEFAULTS) | {
-    "model_groups", "destinations", "upstream",
+# The accepted [gateway] option set: every defaulted knob plus the
+# sub-tables (model_groups / destinations / upstream /
+# selection_policy_overrides) that carry no scalar default.
+_GATEWAY_KEYS = set(_DEFAULTS) | {
+    "model_groups",
+    "destinations",
+    "upstream",
     "selection_policy_overrides",
 }
-_UPSTREAM_OPTIONS = frozenset({"api_key_file", "model_keys"})
-_DESTINATION_OPTIONS = frozenset({
-    "base_url", "priority", "api_key_file", "models",
-})
+_DEST_KEYS = {"base_url", "priority", "api_key_file", "models"}
+_UPSTREAM_KEYS = {"api_key_file", "model_keys"}
+logger = logging.getLogger(__name__)
 
 
 class ConfigError(Exception):
@@ -150,8 +139,7 @@ class Config:
     # Selection strategy: global default + optional per-presented-model
     # overrides (model_keys shape).
     gateway_selection_policy: str = "precedence"
-    gateway_selection_policy_overrides: dict[str, str] = \
-        field(default_factory=dict)
+    gateway_selection_policy_overrides: dict[str, str] = field(default_factory=dict)
     # Host-header defense switch: False disables the unauthenticated-
     # mode Host check (bridge deployments where the published Host can
     # never match the socket's address).
@@ -159,60 +147,28 @@ class Config:
     # Logging verbosity (normalized to uppercase: DEBUG, INFO,
     # WARNING, ERROR, CRITICAL).
     gateway_log_level: str = "INFO"
-    gateway_upstream_api_key: str | None = field(repr=False, default=None)
-    gateway_model_keys: dict[str, str] = field(repr=False,
-                                               default_factory=dict)
+    gateway_upstream_api_key: str | None = field(default=None, repr=False)
+    gateway_model_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
 
-# -- small validation helpers -------------------------------------------------
-
-
-def _table(data: dict, name: str) -> dict:
-    if name not in data:
-        raise ConfigError(f"missing required [{name}] section")
-    table = data[name]
-    if not isinstance(table, dict):
-        raise ConfigError(f"[{name}] must be a table")
-    return table
-
-
-def _no_unknown_keys(table: dict, allowed: frozenset, where: str) -> None:
-    unknown = sorted(set(table) - allowed)
-    if unknown:
+def _unknown(table: dict, allowed: set[str], where: str) -> None:
+    """Refuse any option outside the allowed set (typos must not silently
+    disable safety knobs); the message names the offenders and the menu."""
+    extra = sorted(set(table) - allowed)
+    if extra:
         raise ConfigError(
-            f"{where}: unknown option(s) {unknown}; allowed: "
-            f"{sorted(allowed)}")
+            f"{where}: unknown option(s) {extra}; allowed: {sorted(allowed)}"
+        )
 
 
-def _number(table: dict, key: str, where: str, *, required: bool,
-            default=None, integer: bool = False, gt=None, ge=None):
-    if key not in table:
-        if required:
-            raise ConfigError(f"{where}: missing required option {key!r}")
-        return default
-    value = table[key]
-    if integer:
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise ConfigError(f"{where}.{key}: must be an integer")
-    else:
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            raise ConfigError(f"{where}.{key}: must be a number")
-    # TOML inf/nan pass the gt/ge checks (inf > 0 is True, comparisons
-    # with nan are False-but-not-type-errors) and later crash an
-    # int()/float() conversion - reject at validation.
-    # (float-only: math.isfinite on a huge int would itself Overflow.)
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ConfigError(
-            f"{where}.{key}: must be a finite number, got {value}")
-    if gt is not None and not value > gt:
-        raise ConfigError(f"{where}.{key}: must be > {gt}, got {value}")
-    if ge is not None and not value >= ge:
-        raise ConfigError(f"{where}.{key}: must be >= {ge}, got {value}")
+def _table(parent: dict, name: str, where: str) -> dict:
+    value = parent.get(name)
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where} must be a table")
     return value
 
 
-def _string(table: dict, key: str, where: str, *, required: bool,
-            default=None) -> str:
+def _string(table: dict, key: str, where: str, default=None, required=False) -> str:
     if key not in table:
         if required:
             raise ConfigError(f"{where}: missing required option {key!r}")
@@ -223,46 +179,71 @@ def _string(table: dict, key: str, where: str, *, required: bool,
     return value
 
 
-def _resolve(base: Path, value: str) -> Path:
+def _number(  # noqa: PLR0913, PLR0917 -- the parameters are the validation dimensions one number knob carries
+    table: dict, key: str, where: str, default=None, integer=False, gt=None, ge=None
+):
+    value = table.get(key, default)
+    if key not in table:
+        return value
+    valid = (
+        isinstance(value, int) and not isinstance(value, bool)
+        if integer
+        else isinstance(value, (int, float)) and not isinstance(value, bool)
+    )
+    if not valid:
+        kind = "integer" if integer else "number"
+        raise ConfigError(f"{where}.{key}: must be a {kind}")
+    # TOML inf/nan pass the gt/ge checks (inf > 0 is True, comparisons
+    # with nan are False-but-not-type-errors) and later crash an
+    # int()/float() conversion - reject at validation. (float-only:
+    # math.isfinite on a huge int would itself Overflow.)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ConfigError(f"{where}.{key}: must be a finite number, got {value}")
+    if gt is not None and value <= gt:
+        raise ConfigError(f"{where}.{key}: must be > {gt}, got {value}")
+    if ge is not None and value < ge:
+        raise ConfigError(f"{where}.{key}: must be >= {ge}, got {value}")
+    return value
+
+
+def _path(root: Path, value: str) -> Path:
+    # Relative paths resolve against the CONFIG FILE's directory, never
+    # the CWD.
     path = Path(value)
-    return path if path.is_absolute() else base / path
+    return path if path.is_absolute() else root / path
 
 
-def _read_api_key(path: Path, what: str) -> str:
+def _read_key(path: Path, label: str) -> str:
+    # First nonblank line of a key file (llama.cpp convention). Secrets
+    # come from files only; the value is never logged.
     if not path.is_file():
-        raise ConfigError(f"{what}: key file not found: {path}")
+        raise ConfigError(f"{label}: key file not found: {path}")
     try:
-        lines = path.read_text().splitlines()
+        for line in path.read_text().splitlines():
+            if line.strip():
+                return line.strip()
     except OSError as exc:
-        raise ConfigError(f"{what}: cannot read key file {path}: {exc}") \
-            from exc
-    for line in lines:
-        key = line.strip()
-        if key:
-            return key
-    raise ConfigError(f"{what}: key file {path} has no nonblank line")
+        raise ConfigError(f"{label}: cannot read key file {path}: {exc}") from exc
+    raise ConfigError(f"{label}: key file {path} has no nonblank line")
 
 
-def _bind_is_exposed(host: str) -> bool:
+def _exposed(host: str) -> bool:
     """True when the bind host is NOT provably local-only.
 
     IP literals: exposed iff unspecified (0.0.0.0, ::) or a global
     (public) address; loopback, private (RFC1918), and link-local
     literals stay silent - the operator's LAN case must not warn.
     Hostnames: privacy is NOT provable without DNS resolution, so
-    anything outside the known loopback set warns (conservative).
+    anything outside the known loopback name warns (conservative).
     """
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return host not in _LOOPBACK_HOSTS
+        return host != "localhost"
     return ip.is_unspecified or ip.is_global
 
 
-# -- loading -------------------------------------------------------------------
-
-
-def load_config(path: str | Path) -> Config:
+def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the loader IS the config schema: one validation block per knob
     """Parse and validate the TOML configuration at ``path``.
 
     Raises :class:`ConfigError` for anything invalid; the message names the
@@ -282,285 +263,231 @@ def load_config(path: str | Path) -> Config:
         # tomllib decodes the file as UTF-8 first; a stray non-UTF-8
         # byte raises UnicodeDecodeError, which is neither a
         # TOMLDecodeError nor an OSError.
-        raise ConfigError(
-            f"config file {path} is not valid UTF-8: {exc}") from exc
+        raise ConfigError(f"config file {path} is not valid UTF-8: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read config file {path}: {exc}") from exc
-
     if not isinstance(data, dict):
         raise ConfigError(f"config root of {path} must be a table")
-    unknown_sections = sorted(set(data) - {"gateway"})
-    if unknown_sections:
-        raise ConfigError(
-            f"unknown section(s) {unknown_sections}; allowed: gateway")
+    # ONE mandatory [gateway] section: any other section is unknown.
+    unknown = sorted(set(data) - {"gateway"})
+    if unknown:
+        raise ConfigError(f"unknown section(s) {unknown}; allowed: gateway")
+    if "gateway" not in data:
+        raise ConfigError("missing required [gateway] section")
+    gateway = _table(data, "gateway", "[gateway]")
+    _unknown(gateway, _GATEWAY_KEYS, "[gateway]")
+    root = path.resolve().parent
 
-    base = path.resolve().parent
-    gateway = _table(data, "gateway")
-    _no_unknown_keys(gateway, _GATEWAY_OPTIONS, "[gateway]")
-
-    model_groups: dict[str, str] = {}
-    destinations: dict[str, Destination] = {}
-    gateway_upstream_api_key: str | None = None
-    gateway_model_keys: dict[str, str] = {}
-    gateway_selection_policy_overrides: dict[str, str] = {}
-    groups = gateway.get("model_groups")
-    if groups is not None:
-        if not isinstance(groups, dict):
+    # model_groups: presented name -> pattern. The pattern is compiled
+    # with the EXACT mapping._compile builder at runtime (regex: prefix
+    # handling + glob escaping live there - single source); an
+    # uncompilable pattern must not load clean and 500 every request at
+    # first use.
+    groups = gateway.get("model_groups", {})
+    if not isinstance(groups, dict):
+        raise ConfigError("[gateway.model_groups] must be a table")
+    model_groups = {}
+    for name, pattern in groups.items():
+        if not isinstance(name, str) or not name:
             raise ConfigError(
-                "[gateway.model_groups] must be a table")
-        for name, pattern in groups.items():
-            if not isinstance(name, str) or not name:
-                raise ConfigError(
-                    "[gateway.model_groups]: presented names must be "
-                    "non-empty strings")
-            if not isinstance(pattern, str) or not pattern:
-                raise ConfigError(
-                    f"[gateway.model_groups.{name}]: pattern must be "
-                    f"a non-empty string")
-            try:
-                # Fail-fast invariant: compile the EXACT pattern
-                # mapping._compile builds at runtime (the regex: prefix
-                # handling + glob escaping live there - single source).
-                # An uncompilable pattern must not load clean and 500
-                # every request at first use.
-                _compile(pattern)
-            except re.error as exc:
-                raise ConfigError(
-                    f"[gateway.model_groups.{name}]: invalid pattern: "
-                    f"{exc}") from exc
-            model_groups[name] = pattern
-
-    dest_table = gateway.get("destinations")
-    if dest_table is not None:
-        if not isinstance(dest_table, dict):
+                "[gateway.model_groups]: presented names must be non-empty strings"
+            )
+        if not isinstance(pattern, str) or not pattern:
             raise ConfigError(
-                "[gateway.destinations] must be a table")
-        for dest_id, entry in dest_table.items():
-            where = f"[gateway.destinations.{dest_id}]"
-            if not isinstance(dest_id, str) or not dest_id:
-                raise ConfigError(
-                    "[gateway.destinations]: destination ids must be "
-                    "non-empty strings")
-            if not isinstance(entry, dict):
-                raise ConfigError(f"{where}: must be a table")
-            _no_unknown_keys(entry, _DESTINATION_OPTIONS, where)
-            base_url = _string(entry, "base_url", where, required=True)
-            try:
-                normalized = normalize_base_url(base_url)
-            except RegistryError as exc:
-                raise ConfigError(
-                    f"{where}.base_url: {exc}") from exc
-            priority = _number(entry, "priority", where, required=False,
-                               default=None, integer=True, ge=0)
-            api_key_file: Path | None = None
-            key_file = entry.get("api_key_file")
-            if key_file is not None:
-                if not isinstance(key_file, str) or not key_file:
-                    raise ConfigError(
-                        f"{where}.api_key_file: must be a non-empty "
-                        f"string")
-                api_key_file = _resolve(base, key_file)
-                if not api_key_file.is_file():
-                    raise ConfigError(
-                        f"{where}.api_key_file: key file not found: "
-                        f"{api_key_file}")
-            # Optional seeded model set: the list of model ids the
-            # destination is known to serve (empty hints). It seeds the
-            # registry's known model set so routing and the presented
-            # view work before the first probe; a successful probe
-            # later REPLACES the set.
-            models: tuple[str, ...] = ()
-            raw_models = entry.get("models")
-            if raw_models is not None:
-                if not isinstance(raw_models, list):
-                    raise ConfigError(
-                        f"{where}.models: must be a list of model ids")
-                for model_id in raw_models:
-                    if not isinstance(model_id, str) or not model_id:
-                        raise ConfigError(
-                            f"{where}.models: model ids must be "
-                            f"non-empty strings")
-                models = tuple(raw_models)
-            try:
-                destinations[dest_id] = Destination(
-                    id=dest_id,
-                    base_url=normalized,
-                    priority=priority,
-                    api_key_file=api_key_file,
-                    models=models)
-            except RegistryError as exc:
-                raise ConfigError(f"{where}: {exc}") from exc
+                f"[gateway.model_groups.{name}]: pattern must be a non-empty string"
+            )
+        try:
+            _compile(pattern)
+        except re.error as exc:
+            raise ConfigError(
+                f"[gateway.model_groups.{name}]: invalid pattern: {exc}"
+            ) from exc
+        model_groups[name] = pattern
 
-    gateway_connect_timeout = _number(
-        gateway, "connect_timeout_seconds", "[gateway]",
-        required=False, gt=0,
-        default=_GATEWAY_DEFAULTS["connect_timeout_seconds"])
-    gateway_inference_read_timeout = _number(
-        gateway, "inference_read_timeout_seconds", "[gateway]",
-        required=False, gt=0,
-        default=_GATEWAY_DEFAULTS["inference_read_timeout_seconds"])
-    # Probe knobs (two-speed probing): advisory probing, positive only.
-    gateway_probe_timeout = _number(
-        gateway, "probe_timeout_seconds", "[gateway]",
-        required=False, gt=0,
-        default=_GATEWAY_DEFAULTS["probe_timeout_seconds"])
-    gateway_heartbeat_interval = _number(
-        gateway, "heartbeat_interval_seconds", "[gateway]",
-        required=False, gt=0,
-        default=_GATEWAY_DEFAULTS["heartbeat_interval_seconds"])
-    gateway_stale_after = _number(
-        gateway, "stale_after_seconds", "[gateway]",
-        required=False, gt=0,
-        default=_GATEWAY_DEFAULTS["stale_after_seconds"])
+    # destinations: [gateway.destinations.<id>]. base_url is a REQUIRED
+    # fixed origin; priority / api_key_file / models are optional. The
+    # models list seeds the registry's known model set (empty hints) so
+    # routing and the presented view work before the first probe; a
+    # successful probe later REPLACES the set.
+    raw_destinations = gateway.get("destinations", {})
+    if not isinstance(raw_destinations, dict):
+        raise ConfigError("[gateway.destinations] must be a table")
+    destinations = {}
+    for identity, item in raw_destinations.items():
+        where = f"[gateway.destinations.{identity}]"
+        if not isinstance(identity, str) or not identity:
+            raise ConfigError(
+                "[gateway.destinations]: destination ids must be non-empty strings"
+            )
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where}: must be a table")
+        _unknown(item, _DEST_KEYS, where)
+        url = _string(item, "base_url", where, required=True)
+        try:
+            url = normalize_base_url(url)
+        except RegistryError as exc:
+            raise ConfigError(f"{where}.base_url: {exc}") from exc
+        priority = _number(item, "priority", where, integer=True, ge=0)
+        keyfile = item.get("api_key_file")
+        key_path = None
+        if keyfile is not None:
+            if not isinstance(keyfile, str) or not keyfile:
+                raise ConfigError(f"{where}.api_key_file: must be a non-empty string")
+            key_path = _path(root, keyfile)
+            if not key_path.is_file():
+                raise ConfigError(
+                    f"{where}.api_key_file: key file not found: {key_path}"
+                )
+        models = item.get("models", [])
+        if not isinstance(models, list) or any(
+            not isinstance(m, str) or not m for m in models
+        ):
+            raise ConfigError(
+                f"{where}.models: model ids must be a list of non-empty strings"
+            )
+        try:
+            destinations[identity] = Destination(
+                identity, url, priority, key_path, tuple(models)
+            )
+        except RegistryError as exc:
+            raise ConfigError(f"{where}: {exc}") from exc
+
+    # Destination-call + probe + body-read timeouts: all positive, each
+    # default stated once in _DEFAULTS (read inline here).
+    timeouts = {}
+    for name, default in (
+        ("connect_timeout_seconds", 5.0),
+        ("inference_read_timeout_seconds", 7200.0),
+        ("probe_timeout_seconds", 5.0),
+        ("heartbeat_interval_seconds", 300.0),
+        ("stale_after_seconds", 60.0),
+        ("body_read_timeout_seconds", 30.0),
+    ):
+        timeouts[name] = _number(gateway, name, "[gateway]", default, gt=0)
     # Degradation policy: "hide" default; "error" is the operator
-    # opt-in fail-fast.
-    gateway_degradation_policy = _string(
-        gateway, "degradation_policy", "[gateway]", required=False,
-        default=_GATEWAY_DEFAULTS["degradation_policy"])
-    if gateway_degradation_policy not in DEGRADATION_POLICIES:
+    # opt-in fail-fast. Values validated against the disclosure module's
+    # menu (single source of truth).
+    degradation = _string(gateway, "degradation_policy", "[gateway]", "hide")
+    if degradation not in DEGRADATION_POLICIES:
         raise ConfigError(
-            "[gateway].degradation_policy: must be one of "
-            f"{DEGRADATION_POLICIES}, got "
-            f"{gateway_degradation_policy!r}")
+            f"[gateway].degradation_policy: must be one of {DEGRADATION_POLICIES}, got {degradation!r}"
+        )
     # Selection strategy: global default + optional per-presented-model
     # overrides (model_keys shape). Values validated against the policy
     # module's menu (single source of truth).
-    gateway_selection_policy = _string(
-        gateway, "selection_policy", "[gateway]", required=False,
-        default=_GATEWAY_DEFAULTS["selection_policy"])
-    if gateway_selection_policy not in SELECTION_POLICIES:
+    selection = _string(gateway, "selection_policy", "[gateway]", "precedence")
+    if selection not in SELECTION_POLICIES:
         raise ConfigError(
-            "[gateway].selection_policy: must be one of "
-            f"{SELECTION_POLICIES}, got {gateway_selection_policy!r}")
-    overrides_table = gateway.get("selection_policy_overrides")
-    if overrides_table is not None:
-        if not isinstance(overrides_table, dict):
+            f"[gateway].selection_policy: must be one of {SELECTION_POLICIES}, got {selection!r}"
+        )
+    overrides = gateway.get("selection_policy_overrides", {})
+    if not isinstance(overrides, dict):
+        raise ConfigError("[gateway.selection_policy_overrides] must be a table")
+    for model, strategy in overrides.items():
+        if (
+            not isinstance(model, str)
+            or not model
+            or not isinstance(strategy, str)
+            or not strategy
+        ):
             raise ConfigError(
-                "[gateway.selection_policy_overrides] must be a table")
-        for presented, strategy in overrides_table.items():
-            if not isinstance(presented, str) or not presented:
-                raise ConfigError(
-                    "[gateway.selection_policy_overrides]: presented "
-                    "names must be non-empty strings")
-            if not isinstance(strategy, str) or not strategy:
-                raise ConfigError(
-                    f"[gateway.selection_policy_overrides.{presented}]:"
-                    " must be a non-empty string")
-            if strategy not in SELECTION_POLICIES:
-                raise ConfigError(
-                    f"[gateway.selection_policy_overrides.{presented}]:"
-                    f" must be one of {SELECTION_POLICIES}, got "
-                    f"{strategy!r}")
-            gateway_selection_policy_overrides[presented] = strategy
+                "[gateway.selection_policy_overrides]: names and strategies must be non-empty strings"
+            )
+        if strategy not in SELECTION_POLICIES:
+            raise ConfigError(
+                f"[gateway.selection_policy_overrides.{model}]: must be one of {SELECTION_POLICIES}, got {strategy!r}"
+            )
     # Host-header defense switch: TOML booleans only (true/false) -
     # strings and integers are refused.
     host_check = gateway.get("host_check", True)
     if not isinstance(host_check, bool):
-        raise ConfigError(
-            "[gateway].host_check: must be a boolean")
+        raise ConfigError("[gateway].host_check: must be a boolean")
     # Logging verbosity: matched case-insensitively, normalized to
     # uppercase; the refusal names the option and the allowed values.
-    raw_log_level = _string(
-        gateway, "log_level", "[gateway]", required=False,
-        default=_GATEWAY_DEFAULTS["log_level"])
-    gateway_log_level = raw_log_level.upper()
-    if gateway_log_level not in _LOG_LEVELS:
+    level = _string(gateway, "log_level", "[gateway]", "INFO").upper()
+    if level not in _LEVELS:
+        raw_level = gateway.get("log_level")
         raise ConfigError(
-            "[gateway].log_level: must be one of "
-            f"{', '.join(_LOG_LEVELS)}, got {raw_log_level!r}")
-    # Credential surface: optional GLOBAL key + optional
-    # PER-MODEL overrides, keyed by presented model name. Files must
-    # exist (fail fast); secrets follow the existing discipline: read
-    # from files only (first nonblank line), repr/str-excluded, never
-    # logged. Inline keys are rejected as unknown options.
-    upstream = gateway.get("upstream")
-    if upstream is not None:
-        if not isinstance(upstream, dict):
-            raise ConfigError("[gateway.upstream] must be a table")
-        _no_unknown_keys(upstream, _UPSTREAM_OPTIONS,
-                         "[gateway.upstream]")
-        key_file = upstream.get("api_key_file")
-        if key_file is not None:
-            if not isinstance(key_file, str) or not key_file:
-                raise ConfigError(
-                    "[gateway.upstream].api_key_file: must be a "
-                    "non-empty string")
-            gateway_upstream_api_key = _read_api_key(
-                _resolve(base, key_file),
-                "gateway.upstream.api_key_file")
-        model_keys_table = upstream.get("model_keys")
-        if model_keys_table is not None:
-            if not isinstance(model_keys_table, dict):
-                raise ConfigError(
-                    "[gateway.upstream.model_keys] must be a table")
-            for presented, key_file in model_keys_table.items():
-                if not isinstance(presented, str) or not presented:
-                    raise ConfigError(
-                        "[gateway.upstream.model_keys]: presented names "
-                        "must be non-empty strings")
-                if not isinstance(key_file, str) or not key_file:
-                    raise ConfigError(
-                        f"[gateway.upstream.model_keys.{presented}]: "
-                        "must be a non-empty string")
-                gateway_model_keys[presented] = _read_api_key(
-                    _resolve(base, key_file),
-                    f"gateway.upstream.model_keys.{presented}")
+            f"[gateway].log_level: must be one of {', '.join(_LEVELS)}, got {raw_level!r}"
+        )
+
+    # Credential surface: optional GLOBAL key + optional PER-MODEL
+    # overrides, keyed by presented model name. Files must exist (fail
+    # fast); secrets follow the existing discipline: read from files
+    # only (first nonblank line), repr/str-excluded, never logged.
+    # Inline keys are rejected as unknown options.
+    upstream = gateway.get("upstream", {})
+    if not isinstance(upstream, dict):
+        raise ConfigError("[gateway.upstream] must be a table")
+    _unknown(upstream, _UPSTREAM_KEYS, "[gateway.upstream]")
+    global_key = None
+    if upstream.get("api_key_file") is not None:
+        value = upstream["api_key_file"]
+        if not isinstance(value, str) or not value:
+            raise ConfigError(
+                "[gateway.upstream].api_key_file: must be a non-empty string"
+            )
+        global_key = _read_key(_path(root, value), "gateway.upstream.api_key_file")
+    model_keys = upstream.get("model_keys", {})
+    if not isinstance(model_keys, dict):
+        raise ConfigError("[gateway.upstream.model_keys] must be a table")
+    resolved_keys = {}
+    for model, filename in model_keys.items():
+        if (
+            not isinstance(model, str)
+            or not model
+            or not isinstance(filename, str)
+            or not filename
+        ):
+            raise ConfigError(
+                f"[gateway.upstream.model_keys.{model}]: must be a non-empty string"
+            )
+        resolved_keys[model] = _read_key(
+            _path(root, filename), f"gateway.upstream.model_keys.{model}"
+        )
 
     # Listen/body knobs.
-    host = _string(gateway, "host", "[gateway]", required=False,
-                   default=_GATEWAY_DEFAULTS["host"])
-    port = _number(gateway, "port", "[gateway]", required=False,
-                   default=_GATEWAY_DEFAULTS["port"], integer=True)
-    if not 1 <= port <= 65535:
+    host = _string(gateway, "host", "[gateway]", "127.0.0.1")
+    port = _number(gateway, "port", "[gateway]", 8083, integer=True)
+    if not 1 <= port <= 65535:  # noqa: PLR2004 -- 65535 is the TCP port maximum
         raise ConfigError(f"[gateway].port: must be 1-65535, got {port}")
-    max_request_mib = _number(gateway, "max_request_mib", "[gateway]",
-                              required=False,
-                              default=_GATEWAY_DEFAULTS["max_request_mib"],
-                              gt=0)
-    # The request body-read deadline is a validated knob, not a derived
-    # constant (slowloris dribble bound).
-    body_read_timeout = _number(
-        gateway, "body_read_timeout_seconds", "[gateway]",
-        required=False,
-        default=_GATEWAY_DEFAULTS["body_read_timeout_seconds"], gt=0)
+    mib = _number(gateway, "max_request_mib", "[gateway]", 16, gt=0)
     # The upstream key is OPTIONAL for every bind; an exposed bind logs
     # a startup WARNING instead. load_config runs at CLI startup AND at
     # SIGHUP reload - both are startup moments for the effective config,
     # so both warn.
-    if _bind_is_exposed(host):
+    if _exposed(host):
         logger.warning(
-            "[gateway].host %s is an exposed bind address: the gateway "
-            "may be reachable beyond this machine. Consider "
-            "[gateway.upstream].api_key_file to require a client "
-            "credential, or bind a loopback/private address.", host)
+            "[gateway].host %s is an exposed bind address: the gateway may be reachable beyond this machine. Consider [gateway.upstream].api_key_file to require a client credential, or bind a loopback/private address.",
+            host,
+        )
     # Turning the Host-header defense off is an explicit decision:
     # warn on every load (startup AND SIGHUP reload).
     if not host_check:
         logger.warning(
-            "[gateway].host_check is false: the Host-header defense is "
-            "OFF - unauthenticated mode accepts any Host (the "
-            "DNS-rebinding defense is disabled). Intended for "
-            "firewall-protected LAN deployments only.")
-
+            "[gateway].host_check is false: the Host-header defense is OFF - unauthenticated mode accepts any Host (the DNS-rebinding defense is disabled). Intended for firewall-protected LAN deployments only."
+        )
     return Config(
         host=host,
         port=port,
-        max_request_bytes=int(max_request_mib * _MIB),
-        body_read_timeout_seconds=float(body_read_timeout),
+        max_request_bytes=int(mib * _MIB),
+        body_read_timeout_seconds=float(timeouts["body_read_timeout_seconds"]),
         model_groups=model_groups,
         destinations=destinations,
-        gateway_connect_timeout_seconds=float(gateway_connect_timeout),
+        gateway_connect_timeout_seconds=float(timeouts["connect_timeout_seconds"]),
         gateway_inference_read_timeout_seconds=float(
-            gateway_inference_read_timeout),
-        gateway_probe_timeout_seconds=float(gateway_probe_timeout),
-        gateway_heartbeat_interval_seconds=float(gateway_heartbeat_interval),
-        gateway_stale_after_seconds=float(gateway_stale_after),
-        gateway_degradation_policy=gateway_degradation_policy,
-        gateway_selection_policy=gateway_selection_policy,
-        gateway_selection_policy_overrides=(
-            gateway_selection_policy_overrides),
+            timeouts["inference_read_timeout_seconds"]
+        ),
+        gateway_probe_timeout_seconds=float(timeouts["probe_timeout_seconds"]),
+        gateway_heartbeat_interval_seconds=float(
+            timeouts["heartbeat_interval_seconds"]
+        ),
+        gateway_stale_after_seconds=float(timeouts["stale_after_seconds"]),
+        gateway_degradation_policy=degradation,
+        gateway_selection_policy=selection,
+        gateway_selection_policy_overrides=dict(overrides),
         gateway_host_check=host_check,
-        gateway_log_level=gateway_log_level,
-        gateway_upstream_api_key=gateway_upstream_api_key,
-        gateway_model_keys=gateway_model_keys,
+        gateway_log_level=level,
+        gateway_upstream_api_key=global_key,
+        gateway_model_keys=resolved_keys,
     )

@@ -16,8 +16,7 @@ class GatedStream(httpx.AsyncByteStream):
     stream blocks on ``gate`` until the test releases it (proof the
     request is in flight). Deterministic interleaving, no sleep."""
 
-    def __init__(self, chunks, started: asyncio.Event,
-                 gate: asyncio.Event):
+    def __init__(self, chunks, started: asyncio.Event, gate: asyncio.Event):
         self._chunks = chunks
         self._started = started
         self._gate = gate
@@ -30,8 +29,9 @@ class GatedStream(httpx.AsyncByteStream):
             yield chunk
 
 
-def gated_stream_handler(chunks, started: asyncio.Event,
-                         gate: asyncio.Event, json_model: str):
+def gated_stream_handler(
+    chunks, started: asyncio.Event, gate: asyncio.Event, json_model: str
+):
     """Build the MockTransport handler + its contacted-hosts list: the
     FIRST request gets the gated SSE stream (the in-flight proof);
     every later request gets a JSON reply carrying ``json_model``.
@@ -45,10 +45,14 @@ def gated_stream_handler(chunks, started: asyncio.Event,
         if first:
             first = False
             return httpx.Response(
-                200, stream=GatedStream(chunks, started, gate),
-                headers={"content-type": "text/event-stream"})
+                200,
+                stream=GatedStream(chunks, started, gate),
+                headers={"content-type": "text/event-stream"},
+            )
         return httpx.Response(
-            200, json={"model": json_model, "choices": []},
-            headers={"content-type": "application/json"})
+            200,
+            json={"model": json_model, "choices": []},
+            headers={"content-type": "application/json"},
+        )
 
     return handler, contacted

@@ -17,7 +17,8 @@ Two-speed probing: the RELAXED HEARTBEAT
 background; the REQUEST-DRIVEN TOP-UP (:meth:`ProbeScheduler.top_up`)
 probes ONLY the candidates serving the requested model whose last
 probe ATTEMPT is older than ``stale_after_seconds`` (or never
-attempted) - a server nobody requests is not probed. Both speeds share
+attempted); the top-up never fires for a server nobody requests
+(the relaxed heartbeat still covers ALL candidates at its interval). Both speeds share
 ONE in-flight dedup set (candidate identity = normalized base URL)
 under an asyncio.Lock: a server is NEVER probed twice concurrently
 from any source. :func:`promote_served` completes the loop: a
@@ -62,11 +63,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 
 from reallms_gateway.gateway import adapter
-from reallms_gateway.gateway.disclosure import (
-    AvailabilityEvent, CapabilityDelta)
+from reallms_gateway.gateway.disclosure import AvailabilityEvent, CapabilityDelta
 from reallms_gateway.gateway.registry import (
     HEALTH_ALIVE,
     HEALTH_DEAD,
@@ -94,27 +94,28 @@ def capability_metadata(model_sets: Iterable[Mapping[str, Mapping]]) -> dict:
     anywhere (advisory presence; the per-request snapshot carries the
     authoritative value). Non-integer context hints (bools included)
     are ignored."""
-    context: int | None = None
-    saw_reasoning = False
-    any_reasoning = False
-    for hints_by_model in model_sets:
-        for hints in hints_by_model.values():
-            ctx = hints.get("context")
-            if isinstance(ctx, int) and not isinstance(ctx, bool):
-                if context is None or ctx < context:
-                    context = ctx
-            reasoning = hints.get("reasoning")
-            if isinstance(reasoning, bool):
-                saw_reasoning = True
-                any_reasoning = any_reasoning or reasoning
-    return {"context": context,
-            "thinking": any_reasoning if saw_reasoning else None}
+    smallest = None
+    saw_reason = False
+    thinking = False
+    for models in model_sets:
+        for hints in models.values():
+            value = hints.get("context")
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and (smallest is None or value < smallest)
+            ):
+                smallest = value
+            if "reasoning" in hints:
+                saw_reason = True
+                thinking = thinking or bool(hints["reasoning"])
+    return {"context": smallest, "thinking": thinking if saw_reason else None}
 
 
-def _model_set_label(model_ids: Iterable[str]) -> str:
+def _model_label(models: Iterable[str]) -> str:
     """Deterministic one-line label for a model-set change event."""
-    ids = sorted(model_ids)
-    return ", ".join(ids) if ids else "(empty)"
+    ordered = sorted(models)
+    return ", ".join(ordered) if ordered else "(empty)"
 
 
 class ProbeScheduler:
@@ -139,23 +140,28 @@ class ProbeScheduler:
     failing sink is logged and never crashes the scheduler.
     """
 
-    def __init__(self, registry: DestinationRegistry,
-                 fetch: Callable[[Candidate], Awaitable[list[str]]] \
-                     = adapter.fetch_models,
-                 *,
-                 probe_timeout_seconds: float,
-                 heartbeat_interval_seconds: float,
-                 stale_after_seconds: float,
-                 clock: Callable[[], float] = time.monotonic,
-                 on_event: Callable[[AvailabilityEvent], None] | None = None):
+    def __init__(  # noqa: PLR0913 -- the parameters are the scheduler's probe knobs
+        self,
+        registry: DestinationRegistry,
+        fetch: Callable[[Candidate], Awaitable[list[str]]] = adapter.fetch_models,
+        *,
+        probe_timeout_seconds: float,
+        heartbeat_interval_seconds: float,
+        stale_after_seconds: float,
+        clock: Callable[[], float] = time.monotonic,
+        on_event: Callable[[AvailabilityEvent], None] | None = None,
+    ):
         for name, value in (
-                ("probe_timeout_seconds", probe_timeout_seconds),
-                ("heartbeat_interval_seconds", heartbeat_interval_seconds),
-                ("stale_after_seconds", stale_after_seconds)):
-            if (isinstance(value, bool)
-                    or not isinstance(value, (int, float)) or value <= 0):
-                raise ValueError(
-                    f"{name} must be a positive number, got {value!r}")
+            ("probe_timeout_seconds", probe_timeout_seconds),
+            ("heartbeat_interval_seconds", heartbeat_interval_seconds),
+            ("stale_after_seconds", stale_after_seconds),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be a positive number, got {value!r}")
         self._registry = registry
         self._fetch = fetch
         self._timeout = probe_timeout_seconds
@@ -197,19 +203,20 @@ class ProbeScheduler:
         if self._tasks:
             raise RuntimeError("probe scheduler already started")
         self._stopped = False
-        for candidate in self._dedupe_by_identity(self._registry.candidates()):
-            self._tasks.append(asyncio.create_task(self._loop(candidate)))
+        for item in self._dedupe_by_identity(self._registry.candidates()):
+            self._tasks.append(asyncio.create_task(self._loop(item)))
 
     async def stop(self) -> None:
         """Cancel every task - heartbeat loops AND in-flight top-up
         tasks - and await completion: no task leaks. Safe before
         :meth:`start` and twice."""
         self._stopped = True  # first: no new top-up during the drain
-        for task in self._tasks:
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        tasks = self._tasks
         self._tasks = []
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         pending = list(self._top_up_tasks)
         for task in pending:
             task.cancel()
@@ -230,10 +237,13 @@ class ProbeScheduler:
         flight are SKIPPED (shared in-flight dedup). Isolation: one
         candidate's failure never affects another's probe (per-candidate
         catch + gather)."""
-        targets = self._dedupe_by_identity(self._registry.candidates())
         await asyncio.gather(
-            *(self._probe_guarded(candidate) for candidate in targets),
-            return_exceptions=True)
+            *(
+                self._probe_guarded(item)
+                for item in self._dedupe_by_identity(self._registry.candidates())
+            ),
+            return_exceptions=True,
+        )
 
     async def top_up(self, candidates: Iterable[Candidate]) -> None:
         """Request-driven top-up, called from the chat path AFTER
@@ -251,17 +261,16 @@ class ProbeScheduler:
         if self._stopped:
             return
         try:
-            for candidate in self._dedupe_by_identity(candidates):
-                base_url = candidate.base_url
-                if not await self._try_begin(base_url):
+            for item in self._dedupe_by_identity(candidates):
+                identity = item.base_url
+                if not await self._try_begin(identity):
                     continue  # in-flight probe covers this identity
                 try:
-                    last = self._registry.health(base_url).last_attempt
-                    if last is not None and \
-                            self._clock() - last <= self._stale_after:
-                        self._end(base_url)  # fresh: release the claim
+                    last = self._registry.health(identity).last_attempt
+                    if last is not None and self._clock() - last <= self._stale_after:
+                        self._end(identity)  # fresh: release the claim
                         continue
-                    task = asyncio.create_task(self._run_top_up(candidate))
+                    task = asyncio.create_task(self._run_top_up(item))
                     self._top_up_tasks.add(task)
                     task.add_done_callback(self._top_up_tasks.discard)
                 except Exception:
@@ -269,13 +278,15 @@ class ProbeScheduler:
                     # must release the claim AND keep the loop going -
                     # the remaining candidates still top up for this
                     # request.
-                    self._end(base_url)
-                    logger.warning("request top-up candidate failed: %s",
-                                   candidate.source, exc_info=True)
+                    self._end(identity)
+                    logger.warning(
+                        "request top-up candidate failed: %s",
+                        item.source,
+                        exc_info=True,
+                    )
         except Exception:
             # advisory machinery must never escalate into the request
-            logger.warning("request top-up scheduling failed",
-                           exc_info=True)
+            logger.warning("request top-up scheduling failed", exc_info=True)
 
     async def _run_top_up(self, candidate: Candidate) -> None:
         """Background top-up probe: the in-flight claim was taken by
@@ -314,35 +325,30 @@ class ProbeScheduler:
         self._inflight.discard(base_url)
 
     @staticmethod
-    def _dedupe_by_identity(
-            candidates: Iterable[Candidate]) -> list[Candidate]:
+    def _dedupe_by_identity(candidates: Iterable[Candidate]) -> list[Candidate]:
         """First-seen-order dedup by candidate identity: two
         destination ids CAN share one normalized base URL, and the
         server must be probed ONCE per round/top-up."""
-        seen: set[str] = set()
-        result: list[Candidate] = []
-        for candidate in candidates:
-            if candidate.base_url in seen:
-                continue
-            seen.add(candidate.base_url)
-            result.append(candidate)
-        return result
+        seen = set()
+        unique = []
+        for item in candidates:
+            if item.base_url not in seen:
+                seen.add(item.base_url)
+                unique.append(item)
+        return unique
 
     async def _loop(self, candidate: Candidate) -> None:
         while True:
-            # shared in-flight dedup: a top-up probe holding this
-            # identity makes the heartbeat round SKIP (no concurrent
-            # double-probe from any source; retries next interval)
-            if await self._try_begin(candidate.base_url):
-                try:
-                    await self._probe_candidate(candidate)
-                finally:
-                    self._end(candidate.base_url)
+            # shared in-flight dedup inside _probe_guarded: a top-up
+            # probe holding this identity makes the heartbeat round
+            # SKIP (no concurrent double-probe from any source; retries
+            # next interval)
+            await self._probe_guarded(candidate)
             await asyncio.sleep(self._heartbeat)
 
     async def _probe_candidate(self, candidate: Candidate) -> None:
-        base_url = candidate.base_url
-        previous = self._registry.health(base_url)
+        identity = candidate.base_url
+        before = self._registry.health(identity)
         # The model-set baseline is the registry's CURRENT map for this
         # identity, NOT the passed candidate's copy - a top-up probe
         # carries a request-time snapshot, and a heartbeat probe may
@@ -350,97 +356,119 @@ class ProbeScheduler:
         # baseline double-reports an already-reported transition or
         # misses a real one). The passed candidate still supplies
         # source/fetch routing; the registry stays the source of truth.
-        live = next((c for c in self._registry.candidates()
-                     if c.base_url == base_url), candidate)
-        old_ids = frozenset(live.models)
-        # The capability record BEFORE this round overwrites it
-        # (update_models replaces the model set, set_health replaces
-        # the record): a one-level copy of the model set with hints -
-        # the model-set-change event carries the delta so the sink can
-        # state the presented-view consequence. Hint dicts are not
-        # mutated by probe updates ({} hints merge), so one level
-        # suffices.
-        previous_models = {model_id: dict(hints)
-                           for model_id, hints in live.models.items()}
+        live = next(
+            (item for item in self._registry.candidates() if item.base_url == identity),
+            candidate,
+        )
+        old_models = {model: dict(hints) for model, hints in live.models.items()}
+        old_names = frozenset(old_models)
         # The attempt clock is captured BEFORE the fetch await -
         # last_attempt records EVERY attempt, success or failure.
-        attempted = self._clock()
+        attempt = self._clock()
         try:
-            model_ids = await asyncio.wait_for(
-                self._fetch(candidate), self._timeout)
-        except Exception as exc:  # advisory only: never fatal
-            self._record_failure(base_url, candidate.source, previous, exc,
-                                  attempted)
+            identifiers = await asyncio.wait_for(self._fetch(candidate), self._timeout)
+        except Exception as exc:  # noqa: BLE001 -- advisory only: never fatal
+            self._record_failure(identity, candidate.source, before, exc, attempt)
             return
-        merged = self._registry.update_models(
-            base_url, {model_id: {} for model_id in model_ids})
-        metadata = capability_metadata([merged])
-        self._registry.set_health(base_url, CandidateHealth(
-            state=HEALTH_ALIVE, last_seen=self._clock(),
-            last_attempt=attempted,
-            context=metadata["context"], thinking=metadata["thinking"]))
-        if previous.state != HEALTH_ALIVE:
-            self._emit(AvailabilityEvent(
-                target=candidate.source, kind="state_transition",
-                old_state=previous.state, new_state=HEALTH_ALIVE))
-        new_ids = frozenset(model_ids)
-        if new_ids != old_ids:
+        refreshed = self._registry.update_models(
+            identity, {model: {} for model in identifiers}
+        )
+        current = capability_metadata([refreshed])
+        self._registry.set_health(
+            identity,
+            CandidateHealth(
+                HEALTH_ALIVE,
+                self._clock(),
+                attempt,
+                current["context"],
+                current["thinking"],
+            ),
+        )
+        if before.state != HEALTH_ALIVE:
+            self._emit(
+                AvailabilityEvent(
+                    candidate.source, "state_transition", before.state, HEALTH_ALIVE
+                )
+            )
+        new_names = frozenset(identifiers)
+        if old_names != new_names:
             # capability delta: the model-set-derived aggregates before
             # vs after - attached ONLY when they actually changed (a
             # hint-less set change carries no capability story).
-            old_meta = capability_metadata([previous_models])
+            previous = capability_metadata([old_models])
             delta = None
-            if (old_meta["context"], old_meta["thinking"]) != \
-                    (metadata["context"], metadata["thinking"]):
+            if (previous["context"], previous["thinking"]) != (
+                current["context"],
+                current["thinking"],
+            ):
                 delta = CapabilityDelta(
-                    old_context=old_meta["context"],
-                    old_thinking=old_meta["thinking"],
-                    new_context=metadata["context"],
-                    new_thinking=metadata["thinking"],
-                    old_models=previous_models)
-            self._emit(AvailabilityEvent(
-                target=candidate.source, kind="model_set_change",
-                old_state=_model_set_label(old_ids),
-                new_state=_model_set_label(new_ids),
-                capability_delta=delta))
+                    previous["context"],
+                    previous["thinking"],
+                    current["context"],
+                    current["thinking"],
+                    old_models,
+                )
+            self._emit(
+                AvailabilityEvent(
+                    candidate.source,
+                    "model_set_change",
+                    _model_label(old_names),
+                    _model_label(new_names),
+                    capability_delta=delta,
+                )
+            )
 
-    def _record_failure(self, base_url: str, source: str,
-                        previous: CandidateHealth, exc: Exception,
-                        attempted: float) -> None:
+    def _record_failure(
+        self,
+        identity: str,
+        source: str,
+        previous: CandidateHealth,
+        error: Exception,
+        attempt: float,
+    ) -> None:
         # dead is sticky: alive -> dead on the first failure, and dead
         # stays dead while failures continue (silent, no spam). A
         # candidate never observed alive stays unknown - neutral
         # standing for probe-ignoring destinations. last_attempt
         # records the failure attempt; last_seen stays SUCCESS-only
         # (previous record).
-        new_state = (HEALTH_DEAD if previous.state in (HEALTH_ALIVE,
-                                                       HEALTH_DEAD)
-                     else HEALTH_UNKNOWN)
-        self._registry.set_health(base_url, CandidateHealth(
-            state=new_state, last_seen=previous.last_seen,
-            last_attempt=attempted,
-            context=previous.context, thinking=previous.thinking))
-        if new_state != previous.state:
-            reason = (f"probe timed out after {self._timeout}s"
-                      if isinstance(exc, TimeoutError)
-                      else f"probe failed: {type(exc).__name__}")
-            self._emit(AvailabilityEvent(
-                target=source, kind="state_transition",
-                old_state=previous.state, new_state=new_state,
-                reason=reason))
+        state = (
+            HEALTH_DEAD
+            if previous.state in (HEALTH_ALIVE, HEALTH_DEAD)
+            else HEALTH_UNKNOWN
+        )
+        self._registry.set_health(
+            identity,
+            CandidateHealth(
+                state, previous.last_seen, attempt, previous.context, previous.thinking
+            ),
+        )
+        if state != previous.state:
+            message = (
+                f"probe timed out after {self._timeout}s"
+                if isinstance(error, TimeoutError)
+                else f"probe failed: {type(error).__name__}"
+            )
+            self._emit(
+                AvailabilityEvent(
+                    source, "state_transition", previous.state, state, reason=message
+                )
+            )
 
     def _emit(self, event: AvailabilityEvent) -> None:
         if self._on_event is None:
             return
         try:
             self._on_event(event)
-        except Exception:  # a broken sink must never crash the scheduler
-            logger.warning("availability event sink failed for %s",
-                           event.target)
+        except Exception:  # noqa: BLE001 -- a broken sink must never crash the scheduler
+            logger.warning("availability event sink failed for %s", event.target)
 
 
-def promote_served(registry: DestinationRegistry, candidate: Candidate,
-                   clock: Callable[[], float] = time.monotonic) -> None:
+def promote_served(
+    registry: DestinationRegistry,
+    candidate: Candidate,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
     """Request-success promotion: a completed (2xx) request is direct
     liveness evidence for its serving candidate - flip the health
     record to ``alive`` (``last_seen`` = now; capability hints and the
@@ -452,7 +480,13 @@ def promote_served(registry: DestinationRegistry, candidate: Candidate,
     previous = registry.health(candidate.base_url)
     if previous.state == HEALTH_ALIVE:
         return
-    registry.set_health(candidate.base_url, CandidateHealth(
-        state=HEALTH_ALIVE, last_seen=clock(),
-        last_attempt=previous.last_attempt,
-        context=previous.context, thinking=previous.thinking))
+    registry.set_health(
+        candidate.base_url,
+        CandidateHealth(
+            HEALTH_ALIVE,
+            clock(),
+            previous.last_attempt,
+            previous.context,
+            previous.thinking,
+        ),
+    )

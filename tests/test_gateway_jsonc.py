@@ -14,8 +14,7 @@ from reallms_gateway.gateway.jsonc import JsoncError, loads
 
 
 def test_plain_json_passes_through():
-    assert loads('{"a": 1, "b": [true, null, "x"]}') == {
-        "a": 1, "b": [True, None, "x"]}
+    assert loads('{"a": 1, "b": [true, null, "x"]}') == {"a": 1, "b": [True, None, "x"]}
 
 
 def test_line_comments_stripped():
@@ -43,7 +42,8 @@ def test_trailing_comma_with_comment_before_closer():
 
 def test_comment_markers_inside_strings_preserved():
     assert loads('{"url": "http://example.invalid:8082/v1"}') == {
-        "url": "http://example.invalid:8082/v1"}
+        "url": "http://example.invalid:8082/v1"
+    }
     assert loads('{"a": "b//c"}') == {"a": "b//c"}
     assert loads('{"a": "x/*y*/z"}') == {"a": "x/*y*/z"}
 

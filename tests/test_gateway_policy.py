@@ -12,17 +12,18 @@ unmodified.
 
 from __future__ import annotations
 
-from reallms_gateway.gateway.policy import (
-    RoutingPolicy, apply_policy, default_policy)
+from reallms_gateway.gateway.policy import RoutingPolicy, apply_policy, default_policy
 from reallms_gateway.gateway.registry import Candidate, Destination
 
 
 def _candidate(name: str) -> Candidate:
-    return Candidate(base_url=f"http://{name}.invalid",
-                     request_url=f"http://{name}.invalid/v1",
-                     models={}, source=name,
-                     destination=Destination(id=name,
-                                             base_url=f"http://{name}.invalid"))
+    return Candidate(
+        base_url=f"http://{name}.invalid",
+        request_url=f"http://{name}.invalid/v1",
+        models={},
+        source=name,
+        destination=Destination(id=name, base_url=f"http://{name}.invalid"),
+    )
 
 
 # -- default policy: declared order preserved verbatim ----------------------------
@@ -32,8 +33,9 @@ def test_default_policy_preserves_order_verbatim():
     a, b, c = _candidate("a"), _candidate("b"), _candidate("c")
     candidates = [a, b, c]
     assert default_policy("m", candidates, {}) == [a, b, c]
-    assert [x is y for x, y in zip(default_policy("m", candidates, {}),
-                                   candidates)] == [True, True, True]
+    assert [
+        x is y for x, y in zip(default_policy("m", candidates, {}), candidates)
+    ] == [True, True, True]
 
 
 def test_apply_default_policy_keeps_declared_order():
@@ -146,10 +148,12 @@ def test_determinism_repeated_and_equal_inputs():
     def reversed_order(model, cands, capabilities):
         return list(reversed(cands))
 
-    assert (apply_policy(reversed_order, "m", candidates, caps)
-            == apply_policy(reversed_order, "m", candidates, caps))
-    assert (apply_policy(default_policy, "m", candidates, caps)
-            == apply_policy(default_policy, "m", candidates, caps))
+    assert apply_policy(reversed_order, "m", candidates, caps) == apply_policy(
+        reversed_order, "m", candidates, caps
+    )
+    assert apply_policy(default_policy, "m", candidates, caps) == apply_policy(
+        default_policy, "m", candidates, caps
+    )
 
 
 # -- capabilities passed through opaquely -----------------------------------------
@@ -178,7 +182,15 @@ def test_capabilities_passed_through_opaquely():
 def test_routing_policy_importable_and_annotations_present():
     assert RoutingPolicy is not None
     assert set(apply_policy.__annotations__) == {
-        "policy", "presented_model", "candidates", "capabilities",
-        "return"}
+        "policy",
+        "presented_model",
+        "candidates",
+        "capabilities",
+        "return",
+    }
     assert set(default_policy.__annotations__) == {
-        "presented_model", "candidates", "capabilities", "return"}
+        "presented_model",
+        "candidates",
+        "capabilities",
+        "return",
+    }
