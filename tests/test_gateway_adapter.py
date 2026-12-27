@@ -7,6 +7,8 @@ Fakes only (httpx.MockTransport / in-process streams) - never a real backend.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 
 import httpx
@@ -17,6 +19,8 @@ from reallms_gateway.gateway.adapter import (
     AllCandidatesUnreachable,
     DestinationCredentialError,
     DestinationHTTPError,
+    _candidate_key,
+    _read_key_file,
     fetch_models,
     send_chat,
 )
@@ -72,6 +76,18 @@ async def _collect(stream) -> list:
     return out
 
 
+async def _send_chat_pair(handler):
+    """POST to the candidate pair (a.invalid, b.invalid): one body per
+    attempt (the same body to both - these tests pin transport scope,
+    not body content)."""
+    return await send_chat(
+        [_candidate("a.invalid"), _candidate("b.invalid")],
+        [{"model": "m"}, {"model": "m"}],
+        stream=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+
 class _ChunkStream(httpx.AsyncByteStream):
     """Yields fixed byte chunks; optionally raises mid-stream."""
 
@@ -107,7 +123,7 @@ async def test_send_chat_posts_to_request_url_plus_chat_completions():
 
     await send_chat(
         [_candidate("dest.invalid")],
-        {"model": "m"},
+        [{"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )
@@ -137,7 +153,7 @@ async def test_send_chat_non_stream_returns_response_and_serving_candidate():
     first = _candidate("a.invalid")
     response, served = await send_chat(
         [first, _candidate("b.invalid")],
-        {"model": "m"},
+        [{"model": "m"}, {"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )
@@ -157,7 +173,7 @@ async def test_send_chat_stream_relays_bytes_verbatim():
     candidate = _candidate("a.invalid")
     stream, served = await send_chat(
         [candidate],
-        {"model": "m", "stream": True},
+        [{"model": "m", "stream": True}],
         stream=True,
         transport=httpx.MockTransport(handler),
     )
@@ -176,7 +192,7 @@ async def test_send_chat_stream_is_byte_exact_across_fragments_and_utf8():
 
     stream, _ = await send_chat(
         [_candidate("a.invalid")],
-        {"model": "m", "stream": True},
+        [{"model": "m", "stream": True}],
         stream=True,
         transport=httpx.MockTransport(handler),
     )
@@ -202,12 +218,38 @@ async def test_send_chat_failover_on_connect_level_failure(exc):
     first, second = _candidate("a.invalid"), _candidate("b.invalid")
     response, served = await send_chat(
         [first, second],
-        {"model": "m"},
+        [{"model": "m"}, {"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )
     assert served is second
     assert response.json()["id"] == "from-b"
+
+
+async def test_send_chat_posts_each_candidates_own_body():
+    """Each attempt carries its OWN body: the failover attempt sends the
+    second candidate's body, never the first candidate's (a presented
+    name can span candidates with different concrete model IDs)."""
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.host, json.loads(request.content)))
+        if request.url.host == "a.invalid":
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json={"id": "from-b"})
+
+    first, second = _candidate("a.invalid"), _candidate("b.invalid")
+    _response, served = await send_chat(
+        [first, second],
+        [{"model": "A-model"}, {"model": "B-model"}],
+        stream=False,
+        transport=httpx.MockTransport(handler),
+    )
+    assert served is second
+    assert seen == [
+        ("a.invalid", {"model": "A-model"}),
+        ("b.invalid", {"model": "B-model"}),
+    ]
 
 
 # -- failover OFF: everything else propagates verbatim -----------------------
@@ -223,7 +265,7 @@ async def test_no_failover_on_read_timeout_after_send():
     with pytest.raises(httpx.ReadTimeout):
         await send_chat(
             [_candidate("a.invalid"), _candidate("b.invalid")],
-            {"model": "m"},
+            [{"model": "m"}, {"model": "m"}],
             stream=False,
             transport=httpx.MockTransport(handler),
         )
@@ -238,12 +280,7 @@ async def test_no_failover_on_http_status_error():
         return httpx.Response(500, json={"error": {"message": "boom"}})
 
     with pytest.raises(DestinationHTTPError) as excinfo:
-        await send_chat(
-            [_candidate("a.invalid"), _candidate("b.invalid")],
-            {"model": "m"},
-            stream=False,
-            transport=httpx.MockTransport(handler),
-        )
+        await _send_chat_pair(handler)
     assert excinfo.value.status_code == 500
     assert attempts == ["a.invalid"]  # authoritative answer, no failover
 
@@ -259,7 +296,7 @@ async def test_no_failover_on_mid_stream_interruption():
 
     stream, _ = await send_chat(
         [_candidate("a.invalid"), _candidate("b.invalid")],
-        {"model": "m", "stream": True},
+        [{"model": "m", "stream": True}, {"model": "m", "stream": True}],
         stream=True,
         transport=httpx.MockTransport(handler),
     )
@@ -298,7 +335,7 @@ async def test_streaming_error_body_read_failure_releases_client(monkeypatch):
     with pytest.raises(httpx.ReadError):
         await send_chat(
             [_candidate("a.invalid")],
-            {"model": "m"},
+            [{"model": "m"}],
             stream=True,
             transport=httpx.MockTransport(handler),
         )
@@ -343,7 +380,7 @@ async def test_stream_abandonment_closes_response_and_client(monkeypatch):
 
     stream, _ = await send_chat(
         [_candidate("a.invalid")],
-        {"model": "m", "stream": True},
+        [{"model": "m", "stream": True}],
         stream=True,
         transport=httpx.MockTransport(handler),
     )
@@ -355,6 +392,99 @@ async def test_stream_abandonment_closes_response_and_client(monkeypatch):
     assert len(closed_clients) == 1  # the client released
 
 
+def _client_spy(closed: list) -> type[httpx.AsyncClient]:
+    """An AsyncClient subclass recording every aclose() into ``closed``."""
+
+    class _SpyClient(httpx.AsyncClient):
+        async def aclose(self):
+            closed.append(self)
+            await super().aclose()
+
+    return _SpyClient
+
+
+async def _streaming_relay(chunks, monkeypatch):
+    """A streaming relay over ``chunks`` whose client records every
+    aclose(). Shared setup for the relay-closure tests. Returns
+    ``(relay, stream_obj, closed_clients)``."""
+    closed_clients: list = []
+    monkeypatch.setattr(httpx, "AsyncClient", _client_spy(closed_clients))
+    stream_obj = _RecordingStream(chunks)
+
+    def handler(request):
+        return httpx.Response(
+            200, stream=stream_obj, headers={"content-type": "text/event-stream"}
+        )
+
+    relay, _ = await send_chat(
+        [_candidate("a.invalid")],
+        [{"model": "m", "stream": True}],
+        stream=True,
+        transport=httpx.MockTransport(handler),
+    )
+    return relay, stream_obj, closed_clients
+
+
+async def test_relay_closed_without_starting_releases_response_and_client(monkeypatch):
+    # The cleanup must not depend on the body iterator STARTING: a
+    # relay that is never iterated still releases the response +
+    # client when closed (aclose() on a never-started bare generator
+    # cannot run its finally).
+    relay, stream_obj, closed_clients = await _streaming_relay(
+        [b"data: a\n\n", b"data: b\n\n"], monkeypatch
+    )
+    await relay.aclose()  # closed WITHOUT ever iterating
+    assert stream_obj.closed
+    assert len(closed_clients) == 1
+
+
+async def test_stream_relay_full_consumption_releases_response_and_client(
+    monkeypatch,
+):
+    # The ordinary-completion closure point: full consumption closes
+    # the response + client exactly once.
+    relay, stream_obj, closed_clients = await _streaming_relay(
+        [b"data: a\n\n", b"data: [DONE]\n\n"], monkeypatch
+    )
+    chunks = await _collect(relay)
+    assert b"".join(chunks) == b"data: a\n\ndata: [DONE]\n\n"
+    assert stream_obj.closed
+    assert len(closed_clients) == 1
+
+
+async def test_cancellation_while_sending_releases_client(monkeypatch):
+    # Cancelling the request while the destination send is in flight
+    # must release the client AND propagate the cancellation (never
+    # swallow it, never leak the client - CancelledError is not an
+    # Exception, so a plain except cannot see it).
+    closed_clients: list = []
+    monkeypatch.setattr(httpx, "AsyncClient", _client_spy(closed_clients))
+
+    class _GatedTransport(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.started = asyncio.Event()
+
+        async def handle_async_request(self, request):
+            self.started.set()
+            await asyncio.Event().wait()  # hangs until the task is cancelled
+            raise AssertionError("unreachable")  # pragma: no cover
+
+    transport = _GatedTransport()
+    task = asyncio.create_task(
+        send_chat(
+            [_candidate("a.invalid")],
+            [{"model": "m", "stream": True}],
+            stream=True,
+            transport=transport,
+        )
+    )
+    await asyncio.wait_for(transport.started.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(closed_clients) == 1  # the client released
+
+
 # -- all candidates unreachable -> 503 signal --------------------------------
 
 
@@ -363,19 +493,29 @@ async def test_all_candidates_unreachable_carries_503_body():
         raise httpx.ConnectError("refused")
 
     with pytest.raises(AllCandidatesUnreachable) as excinfo:
-        await send_chat(
-            [_candidate("a.invalid"), _candidate("b.invalid")],
-            {"model": "m"},
-            stream=False,
-            transport=httpx.MockTransport(handler),
-        )
+        await _send_chat_pair(handler)
     assert excinfo.value.body == all_candidates_failed_body()
 
 
 async def test_empty_candidate_list_raises_all_unreachable():
     with pytest.raises(AllCandidatesUnreachable) as excinfo:
-        await send_chat([], {"model": "m"}, stream=False)
+        await send_chat([], [], stream=False)
     assert excinfo.value.body == all_candidates_failed_body()
+
+
+async def test_send_chat_rejects_body_count_mismatch():
+    # one body per candidate: a mismatch is a caller contract violation
+    # (AdapterError), never a silently truncated failover
+    def handler(request):  # pragma: no cover - the guard fires pre-send
+        return httpx.Response(200, json={})
+
+    with pytest.raises(AdapterError):
+        await send_chat(
+            [_candidate("a.invalid")],
+            [{"model": "m"}, {"model": "n"}],
+            stream=False,
+            transport=httpx.MockTransport(handler),
+        )
 
 
 # -- fetch_models -------------------------------------------------------------
@@ -476,7 +616,7 @@ async def test_api_key_bearer_sent_only_to_own_candidate(tmp_path):
             _candidate("a.invalid", key_file=key_a, source="a"),
             _candidate("b.invalid", key_file=key_b, source="b"),
         ],
-        {"model": "m"},
+        [{"model": "m"}, {"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )
@@ -498,7 +638,7 @@ async def test_api_key_reads_first_nonblank_line(tmp_path):
 
     await send_chat(
         [_candidate("a.invalid", key_file=key)],
-        {"model": "m"},
+        [{"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )
@@ -525,7 +665,7 @@ async def test_candidate_without_key_file_sends_no_auth(tmp_path):
     )
     await send_chat(
         [candidate],
-        {"model": "m"},
+        [{"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )
@@ -549,7 +689,7 @@ async def test_missing_key_file_fails_closed_without_failover(tmp_path):
     with pytest.raises(DestinationCredentialError):
         await send_chat(
             [candidate, _candidate("b.invalid")],
-            {"model": "m"},
+            [{"model": "m"}, {"model": "m"}],
             stream=False,
             transport=httpx.MockTransport(handler),
         )
@@ -566,10 +706,38 @@ async def test_blank_key_file_fails_closed(tmp_path):
     with pytest.raises(DestinationCredentialError):
         await send_chat(
             [candidate],
-            {"model": "m"},
+            [{"model": "m"}],
             stream=False,
             transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
         )
+
+
+# Key content that parses as text but cannot travel as an HTTP header
+# value. Materialized as fixed bytes (str.encode defaults to UTF-8,
+# never the locale's encoding) so the fixture is locale-independent.
+_UNENCODABLE_KEYS = [
+    ("invalid-utf8", b"\x80LEAK-IU8-KEY\n"),
+    ("bom", "\ufeffLEAK-BOM-KEY\n".encode()),
+    ("non-ascii", "café-LEAK-NA-KEY\n".encode()),
+]
+
+
+@pytest.mark.parametrize(("label", "raw"), _UNENCODABLE_KEYS)
+async def test_unencodable_key_file_fails_closed(tmp_path, label, raw):
+    # A key file swapped mid-run to content that cannot be sent as a
+    # header value is a LOCAL credential problem. The reader raises
+    # AdapterError (fail-closed) - never a raw UnicodeDecodeError and
+    # never the key itself - and the candidate accessor wraps it as
+    # DestinationCredentialError, the face's 503 signal. This mirrors
+    # the load-time boundary rules at request time, so a file that
+    # changes after load cannot ride the good-content paths.
+    key = tmp_path / f"{label}.key"
+    key.write_bytes(raw)
+    with pytest.raises(AdapterError):
+        _read_key_file(key)
+    candidate = _candidate("a.invalid", key_file=key, source="a")
+    with pytest.raises(DestinationCredentialError):
+        await _candidate_key(candidate)
 
 
 async def test_secret_absent_from_repr_str_and_logs(tmp_path, caplog):
@@ -582,7 +750,7 @@ async def test_secret_absent_from_repr_str_and_logs(tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
     await send_chat(
         [candidate],
-        {"model": "m"},
+        [{"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(handler),
     )

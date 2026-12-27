@@ -15,6 +15,8 @@ Fakes only - never a real backend.
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 
@@ -67,6 +69,12 @@ def test_normalize_brackets_ipv6_host():
 def test_normalize_rejects_invalid_origins(bad):
     with pytest.raises(RegistryError):
         normalize_base_url(bad)
+
+
+def test_normalize_checks_length_of_complete_chat_url():
+    # The origin fits the URL parser's budget until the route is appended.
+    with pytest.raises(RegistryError, match="invalid base URL"):
+        normalize_base_url("https://" + "a" * 65520)
 
 
 def test_normalize_rejects_unparsable_ipv6_literal():
@@ -128,6 +136,50 @@ def test_url_error_messages_redact_delimiter_before_at(bad):
     assert "pw" not in message
 
 
+@pytest.mark.parametrize(
+    "bad,marker",
+    [
+        ("http://h.invalid:1?q=tokEN1", "tokEN1"),  # marker in the query
+        ("http://h.invalid:1#frag-tokEN2", "tokEN2"),  # marker in the fragment
+        ("http://h.invalid:1/tokEN3", "tokEN3"),  # marker in the path
+    ],
+)
+def test_url_error_messages_omit_query_fragment_path_markers(bad, marker):
+    # Refusal messages reach startup stderr AND the reload fail-safe
+    # log: a rejected URL's raw query, fragment or path can carry a
+    # pasted token. The message names the offending field and reason
+    # and echoes only the safely-obtainable origin - the marker must
+    # never appear.
+    with pytest.raises(RegistryError) as excinfo:
+        normalize_base_url(bad)
+    message = str(excinfo.value)
+    assert marker not in message
+    assert "h.invalid" in message  # the safe origin still names the URL
+
+
+def test_url_error_messages_do_not_echo_parser_text():
+    # urlsplit's port-refusal text QUOTES the offending port string,
+    # and the raw value echo carries it too: parser messages and raw
+    # input echoing the port must not reach the refusal - the fixed
+    # reason names the failure without quoting the input.
+    with pytest.raises(RegistryError) as excinfo:
+        normalize_base_url("http://h.invalid:sec")
+    message = str(excinfo.value)
+    assert "invalid base URL" in message
+    assert "sec" not in message
+
+
+def test_unparsable_url_refusal_does_not_echo_parser_text():
+    # Same discipline for the unparsable literal: urlsplit's parser
+    # message quotes the offending fragment, and the raw value echo
+    # carries it too - neither may reach the refusal.
+    with pytest.raises(RegistryError) as excinfo:
+        normalize_base_url("http://[oops]")
+    message = str(excinfo.value)
+    assert "invalid base URL" in message
+    assert "oops" not in message
+
+
 # -- Destination field validation --------------------------------------------
 
 
@@ -175,6 +227,116 @@ def test_constructor_takes_declared_destinations_in_order():
     b = Destination(id="b", base_url="http://b.invalid:2")
     reg = DestinationRegistry([a, b])
     assert reg.destinations == (a, b)
+
+
+# -- one origin binds ONE key-file binding --------------------------------------
+
+
+def test_registry_refuses_conflicting_key_bindings_both_orders(tmp_path):
+    # The registry pools model sets and health by normalized origin
+    # while the adapter sends each destination's own key: two accounts
+    # at one origin would share catalogs (a probe for one account
+    # erases the other's models) and requests could bill to the wrong
+    # account. Registration refuses the conflict in EITHER order.
+    keyed = Destination(
+        id="keyed", base_url="http://h.invalid:1", api_key_file=tmp_path / "k.txt"
+    )
+    keyless = Destination(id="bare", base_url="http://h.invalid:1")
+    with pytest.raises(RegistryError, match="key-file"):
+        DestinationRegistry([keyed, keyless])
+    with pytest.raises(RegistryError, match="key-file"):
+        DestinationRegistry([keyless, keyed])
+
+
+def test_registry_refuses_different_key_files_at_one_origin(tmp_path):
+    a = Destination(
+        id="a", base_url="http://h.invalid:1", api_key_file=tmp_path / "a.txt"
+    )
+    b = Destination(
+        id="b", base_url="http://h.invalid:1", api_key_file=tmp_path / "b.txt"
+    )
+    with pytest.raises(RegistryError, match="key-file"):
+        DestinationRegistry([a, b])
+
+
+def test_registry_refuses_explicit_default_port_variant(tmp_path):
+    # An explicit default port normalizes to the SAME origin as the
+    # bare variant: the conflict must be caught through normalization.
+    keyed = Destination(
+        id="keyed", base_url="http://h.invalid:80", api_key_file=tmp_path / "k.txt"
+    )
+    bare = Destination(id="bare", base_url="http://h.invalid")
+    assert keyed.base_url == bare.base_url == "http://h.invalid"
+    with pytest.raises(RegistryError, match="key-file"):
+        DestinationRegistry([keyed, bare])
+
+
+def test_register_refuses_conflicting_key_binding(tmp_path):
+    reg = DestinationRegistry([Destination(id="a", base_url="http://h.invalid:1")])
+    with pytest.raises(RegistryError, match="key-file"):
+        reg.register(
+            Destination(
+                id="b", base_url="http://h.invalid:1", api_key_file=tmp_path / "k.txt"
+            )
+        )
+    # the refused destination is NOT appended
+    assert [d.id for d in reg.destinations] == ["a"]
+
+
+def test_equivalent_bindings_at_one_origin_stay_dedupable(tmp_path):
+    # Two destinations sharing ONE origin AND one credential binding
+    # are the legitimate dedup case: the pooled sets stay consistent.
+    shared = tmp_path / "shared.txt"
+    reg = DestinationRegistry(
+        [
+            Destination(id="a", base_url="http://h.invalid:1", api_key_file=shared),
+            Destination(id="b", base_url="http://h.invalid:1", api_key_file=shared),
+        ]
+    )
+    assert [d.id for d in reg.destinations] == ["a", "b"]
+    keyless = DestinationRegistry(
+        [
+            Destination(id="a", base_url="http://h.invalid:1"),
+            Destination(id="b", base_url="http://h.invalid:1"),
+        ]
+    )
+    assert [d.id for d in keyless.destinations] == ["a", "b"]
+
+
+def test_register_allows_equivalent_binding_at_one_origin(tmp_path):
+    shared = tmp_path / "shared.txt"
+    reg = DestinationRegistry(
+        [Destination(id="a", base_url="http://h.invalid:1", api_key_file=shared)]
+    )
+    reg.register(
+        Destination(id="b", base_url="http://h.invalid:1", api_key_file=shared)
+    )
+    assert [d.id for d in reg.destinations] == ["a", "b"]
+
+
+def test_distinct_origins_keep_independent_key_bindings(tmp_path):
+    reg = DestinationRegistry(
+        [
+            Destination(
+                id="a", base_url="http://a.invalid:1", api_key_file=tmp_path / "a.txt"
+            ),
+            Destination(
+                id="b", base_url="http://b.invalid:1", api_key_file=tmp_path / "b.txt"
+            ),
+        ]
+    )
+    assert [d.id for d in reg.destinations] == ["a", "b"]
+
+
+def test_conflicting_bindings_fail_config_load(tmp_path):
+    (tmp_path / "k1.txt").write_text("secret\n")
+    text = MINIMAL + (
+        '\n[gateway.destinations.one]\nbase_url = "http://h.invalid:1"'
+        '\napi_key_file = "k1.txt"'
+        '\n[gateway.destinations.two]\nbase_url = "http://h.invalid:1"\n'
+    )
+    with pytest.raises(ConfigError, match="conflicting key-file bindings"):
+        load_config(write_config(tmp_path, text))
 
 
 # -- config [gateway.destinations.<id>] validation --------------------------
@@ -516,3 +678,50 @@ def test_all_candidates_failed_body_is_openai_style():
     # each call returns a fresh dict (callers cannot share-mutate)
     body["error"]["message"] = "mutated"
     assert all_candidates_failed_body()["error"]["message"] != "mutated"
+
+
+# -- availability sink: zero registry view work above INFO -------------------
+
+
+def test_sink_above_info_does_zero_registry_view_work(monkeypatch, caplog):
+    # Skip enrichment and rendering entirely when INFO is disabled.
+    # The request path still needs candidate selection at every log level.
+    from reallms_gateway import __main__ as entry
+    from reallms_gateway.gateway.disclosure import AvailabilityEvent
+
+    registry = DestinationRegistry(
+        [Destination(id="d1", base_url="http://d1.invalid:1")]
+    )
+    registry.update_models("http://d1.invalid:1", {"Qwen4-A": {}})
+    groups = {"qwen4": "qwen4*"}
+
+    calls: list = []
+    real_select = registry.select_candidates
+    real_candidates = registry.candidates
+
+    def counting_select(*args, **kwargs):
+        calls.append("select_candidates")
+        return real_select(*args, **kwargs)
+
+    def counting_candidates():
+        calls.append("candidates")
+        return real_candidates()
+
+    monkeypatch.setattr(registry, "select_candidates", counting_select)
+    monkeypatch.setattr(registry, "candidates", counting_candidates)
+    caplog.set_level(logging.WARNING, logger=entry.__name__)
+
+    emit = entry._availability_sink(registry, groups)
+    # an ACTUAL transition (a line WOULD be warranted): with the level
+    # above INFO the enrichment, the line and the view build must all
+    # be skipped - zero registry view calls
+    emit(
+        AvailabilityEvent(
+            target="d1",
+            kind="state_transition",
+            old_state="alive",
+            new_state="dead",
+            reason="probe failed: ConnectError",
+        )
+    )
+    assert calls == []

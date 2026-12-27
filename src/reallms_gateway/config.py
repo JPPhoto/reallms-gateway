@@ -70,6 +70,7 @@ from reallms_gateway.gateway.registry import (
     Destination,
     RegistryError,
     normalize_base_url,
+    validate_key_bindings,
 )
 
 _MIB = 1024 * 1024
@@ -215,16 +216,61 @@ def _path(root: Path, value: str) -> Path:
 
 def _read_key(path: Path, label: str) -> str:
     # First nonblank line of a key file (llama.cpp convention). Secrets
-    # come from files only; the value is never logged.
+    # come from files only; the value is never logged. Decoding is
+    # explicit UTF-8: invalid bytes are a clean ConfigError naming the
+    # file (the content is never quoted), never a UnicodeDecodeError
+    # escaping the loader in either CLI mode.
     if not path.is_file():
         raise ConfigError(f"{label}: key file not found: {path}")
     try:
-        for line in path.read_text().splitlines():
-            if line.strip():
-                return line.strip()
+        data = path.read_bytes()
     except OSError as exc:
         raise ConfigError(f"{label}: cannot read key file {path}: {exc}") from exc
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{label}: key file {path} is not valid UTF-8") from None
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
     raise ConfigError(f"{label}: key file {path} has no nonblank line")
+
+
+def _check_destination_key(path: Path, where: str) -> None:
+    # The destination key is sent to the backend as an HTTP header
+    # value, so the boundary validates what the request path cannot
+    # recover from: a key that does not decode (invalid UTF-8), carries
+    # a byte-order mark, or is not ASCII-encodable would fail at
+    # request time (HTTP 500). Refuse at load/assembly with a
+    # sanitized error - the file CONTENT is never quoted. A blank file
+    # is NOT refused here: the request-time fail-closed 503 semantics
+    # stay.
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ConfigError(
+            f"{where}.api_key_file: cannot read key file {path}: {exc}"
+        ) from exc
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(
+            f"{where}.api_key_file: key file {path} is not valid UTF-8"
+        ) from None
+    if text.startswith("\ufeff"):
+        raise ConfigError(
+            f"{where}.api_key_file: key file {path} has a UTF-8 byte-order mark"
+        ) from None
+    for line in text.splitlines():
+        if line.strip():
+            key = line.strip()
+            try:
+                key.encode("ascii")
+            except UnicodeEncodeError:
+                raise ConfigError(
+                    f"{where}.api_key_file: key in {path} is not encodable as an HTTP header value"
+                ) from None
+            return
 
 
 def _exposed(host: str) -> bool:
@@ -264,6 +310,10 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
         # byte raises UnicodeDecodeError, which is neither a
         # TOMLDecodeError nor an OSError.
         raise ConfigError(f"config file {path} is not valid UTF-8: {exc}") from exc
+    except (ValueError, RecursionError):
+        raise ConfigError(
+            f"malformed TOML in {path}: value exceeds parser limits"
+        ) from None
     except OSError as exc:
         raise ConfigError(f"cannot read config file {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -298,6 +348,16 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
             )
         try:
             _compile(pattern)
+        except (OverflowError, ValueError):
+            # Counts can exceed either the integer digit limit or the
+            # regex engine's repetition limit.
+            raise ConfigError(
+                f"[gateway.model_groups.{name}]: pattern repetition count is out of range"
+            ) from None
+        except RecursionError:
+            raise ConfigError(
+                f"[gateway.model_groups.{name}]: pattern nesting is too deep"
+            ) from None
         except re.error as exc:
             raise ConfigError(
                 f"[gateway.model_groups.{name}]: invalid pattern: {exc}"
@@ -338,6 +398,7 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
                 raise ConfigError(
                     f"{where}.api_key_file: key file not found: {key_path}"
                 )
+            _check_destination_key(key_path, where)
         models = item.get("models", [])
         if not isinstance(models, list) or any(
             not isinstance(m, str) or not m for m in models
@@ -351,6 +412,10 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
             )
         except RegistryError as exc:
             raise ConfigError(f"{where}: {exc}") from exc
+    try:
+        validate_key_bindings(destinations.values())
+    except RegistryError as exc:
+        raise ConfigError(f"[gateway.destinations]: {exc}") from exc
 
     # Destination-call + probe + body-read timeouts: all positive, each
     # default stated once in _DEFAULTS (read inline here).
@@ -363,7 +428,15 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
         ("stale_after_seconds", 60.0),
         ("body_read_timeout_seconds", 30.0),
     ):
-        timeouts[name] = _number(gateway, name, "[gateway]", default, gt=0)
+        value = _number(gateway, name, "[gateway]", default, gt=0)
+        try:
+            timeouts[name] = float(value)
+        except OverflowError:
+            # An oversized integer overflows float() at conversion -
+            # validate the CONVERTED value here, not downstream.
+            raise ConfigError(
+                f"[gateway].{name}: too large to convert to seconds"
+            ) from None
     # Degradation policy: "hide" default; "error" is the operator
     # opt-in fail-fast. Values validated against the disclosure module's
     # menu (single source of truth).
@@ -452,6 +525,14 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
     if not 1 <= port <= 65535:  # noqa: PLR2004 -- 65535 is the TCP port maximum
         raise ConfigError(f"[gateway].port: must be 1-65535, got {port}")
     mib = _number(gateway, "max_request_mib", "[gateway]", 16, gt=0)
+    try:
+        max_request_bytes = int(mib * _MIB)
+    except OverflowError:
+        # A huge float makes the byte product infinite: int() of it
+        # overflows - validate the CONVERTED value here.
+        raise ConfigError(
+            "[gateway].max_request_mib: too large to convert to bytes"
+        ) from None
     # The upstream key is OPTIONAL for every bind; an exposed bind logs
     # a startup WARNING instead. load_config runs at CLI startup AND at
     # SIGHUP reload - both are startup moments for the effective config,
@@ -470,19 +551,17 @@ def load_config(path: str | Path) -> Config:  # noqa: PLR0912, PLR0915 -- the lo
     return Config(
         host=host,
         port=port,
-        max_request_bytes=int(mib * _MIB),
-        body_read_timeout_seconds=float(timeouts["body_read_timeout_seconds"]),
+        max_request_bytes=max_request_bytes,
+        body_read_timeout_seconds=timeouts["body_read_timeout_seconds"],
         model_groups=model_groups,
         destinations=destinations,
-        gateway_connect_timeout_seconds=float(timeouts["connect_timeout_seconds"]),
-        gateway_inference_read_timeout_seconds=float(
-            timeouts["inference_read_timeout_seconds"]
-        ),
-        gateway_probe_timeout_seconds=float(timeouts["probe_timeout_seconds"]),
-        gateway_heartbeat_interval_seconds=float(
-            timeouts["heartbeat_interval_seconds"]
-        ),
-        gateway_stale_after_seconds=float(timeouts["stale_after_seconds"]),
+        gateway_connect_timeout_seconds=timeouts["connect_timeout_seconds"],
+        gateway_inference_read_timeout_seconds=timeouts[
+            "inference_read_timeout_seconds"
+        ],
+        gateway_probe_timeout_seconds=timeouts["probe_timeout_seconds"],
+        gateway_heartbeat_interval_seconds=timeouts["heartbeat_interval_seconds"],
+        gateway_stale_after_seconds=timeouts["stale_after_seconds"],
         gateway_degradation_policy=degradation,
         gateway_selection_policy=selection,
         gateway_selection_policy_overrides=dict(overrides),

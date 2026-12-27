@@ -130,8 +130,48 @@ def test_template_self_sync(checker, tmp_path, capsys):
     assert code == 0
 
 
+def test_motivation_instructions_are_not_an_answer(checker):
+    template = TEMPLATE.read_text(encoding="utf-8")
+    body = template.replace("[Why is this change needed? Describe the use case.]", "")
+    assert "empty section: ## Motivation" in checker.check(body, template)
+
+
 def test_empty_body_fails(checker, tmp_path, capsys):
     for body in ("", "   \n\n  \t "):
         code, out = _run(checker, tmp_path, capsys, body)
         assert code == 1
         assert "empty body" in out.splitlines()
+
+
+def test_headings_only_body_fails(checker, tmp_path, capsys):
+    # A body of only the five headings carries no answers; the old
+    # checker accepted it because every heading was present and no
+    # single-line placeholder matched verbatim.
+    body = "## Summary\n\n## Motivation\n\n## Tests\n\n## Docs\n\n## Checklist\n"
+    code, out = _run(checker, tmp_path, capsys, body)
+    assert code == 1
+    findings = out.splitlines()
+    assert "empty section: ## Summary" in findings
+    assert "empty section: ## Motivation" in findings
+    assert "empty section: ## Tests" in findings
+    # Checklist-only sections keep their purpose: boxes, not prose.
+    assert not any("Docs" in f or "Checklist" in f for f in findings)
+
+
+def test_partially_filled_template_fails_on_multiline_prompt(checker, tmp_path, capsys):
+    # The template's Tests prompt spans three lines, so the old
+    # single-line placeholder pattern never matched it; replacing just
+    # Summary and Motivation used to pass the check.
+    template = TEMPLATE.read_text(encoding="utf-8")
+    body = template.replace(
+        "[What does this PR change, in one or two sentences?]",
+        "This PR fixes the streaming relay.",
+    ).replace(
+        "[Why is this change needed? Describe the use case.]",
+        "Large responses used to stall.",
+    )
+    code, out = _run(checker, tmp_path, capsys, body)
+    assert code == 1
+    findings = out.splitlines()
+    assert any(f.startswith("placeholder text left behind:") for f in findings)
+    assert not any("Docs" in f or "Checklist" in f for f in findings)

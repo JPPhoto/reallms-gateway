@@ -62,6 +62,15 @@ class GatewayState:
     # never match the socket's address). Fail-safe default: True.
     host_check: bool = True
     scheduler: ProbeScheduler | None = None
+    # Body-size limits + request timeouts: read PER REQUEST like every
+    # field above, so a reload swap applies the new values to
+    # SUBSEQUENT requests while in-flight requests keep the values
+    # they were admitted with. The defaults mirror the [gateway] knob
+    # defaults.
+    max_request_bytes: int = 16 * 1024 * 1024
+    body_read_timeout_seconds: float = 30.0
+    connect_timeout_seconds: float = 5.0
+    inference_read_timeout_seconds: float = 7200.0
 
 
 @dataclass
@@ -74,13 +83,18 @@ class AppState:
     the reload preserves it across swaps). ``log_level`` is the knob
     the app was STARTED with: the lifespan re-applies the per-request
     logging gate at serve time (after uvicorn's configure_logging
-    ran); a committed reload keeps it current."""
+    ran); a committed reload keeps it current. ``host``/``port`` are
+    the bind the listener was STARTED with: the socket lives OUTSIDE
+    the swappable state, so a reload that changes them is refused
+    before any swap."""
 
     current: GatewayState
     on_sighup: Callable[[], None] | None = None
     scheduler_started: bool = False
     shutting_down: bool = False
     log_level: str = "INFO"
+    host: str = "127.0.0.1"
+    port: int = 8083
 
 
 def per_request_log_level(knob: str) -> int | str:

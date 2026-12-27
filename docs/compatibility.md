@@ -24,22 +24,21 @@ the gateway never calls backend management routes.
   per-provider ownership would churn with topology.
 - The view is recomputed per request: it always reflects the current
   effective state.
-- `degradation_policy = "hide"` (default) omits presented names whose
-  every candidate is probed down (chat requests for them are still
-  attempted; 503 only if no destination accepts). `"error"` keeps the
-  entry listed and fails chat fast with 503 on fresh probed-down
-  evidence.
+- When all candidates for a model are marked down, the default
+  `degradation_policy = "hide"` omits it from the list and still
+  attempts chat. With `"error"`, the entry stays listed and chat
+  returns 503 without a connection attempt. The staleness setting
+  schedules new probes. It does not expire a candidate's health record.
 
 ## Model-field rewrite
 
-- Request side: presented name -> destination model ID (the first
-  candidate whose known model set maps to the presented name; else the
-  ID passes through under its own name).
+- For each attempt the gateway sends the first model ID in that
+  destination's catalog that maps to the requested name. A backup may
+  use a different ID for the same name. Unmapped IDs pass through.
 - Response side: destination -> presented. Non-streaming: JSON parse +
   re-serialize. Streaming: per complete `data:` line.
-- Everything else in the body stays byte/value faithful. A response
-  without a `model` key (or not JSON) is relayed verbatim with no
-  re-serialization.
+- Rewriting can change JSON formatting. A response without a `model`
+  key or an unparseable payload passes through unchanged.
 
 ## Error shapes (exact)
 
@@ -51,6 +50,9 @@ the gateway never calls backend management routes.
   `host_check = false` disables it; keyed mode is unaffected.
 - 400/413/408: malformed body / over-limit body / slow body, per the
   documented body discipline.
+- A rewritten response containing a non-finite number produces 502
+  `destination response cannot be serialized` with type `server_error`.
+  After streaming starts this becomes one terminal SSE error event.
 - Non-connect transport failures (read timeouts, connection errors
   after the request was sent) are mapped at the face: timeout -> 504
   "destination response timed out", other -> 502 "destination

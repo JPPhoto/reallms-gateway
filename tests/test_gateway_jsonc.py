@@ -78,3 +78,28 @@ def test_malformed_json_is_error():
 def test_empty_and_whitespace_input_errors():
     with pytest.raises(ValueError):
         loads("")
+
+
+def test_comma_only_object_is_malformed_not_repaired():
+    # An object containing only a comma is malformed JSONC. The parser
+    # must NOT silently repair it into an empty object.
+    with pytest.raises(ValueError):
+        loads("{,}")
+
+
+def test_block_comment_between_digits_does_not_join_them():
+    # A block comment between two digits must not fuse them into one
+    # number: the comment becomes whitespace, so the digits stay
+    # separate tokens and the input is malformed.
+    with pytest.raises(ValueError):
+        loads("1/*x*/2")
+
+
+def test_removed_comments_preserve_line_boundaries():
+    # A multi-line block comment becomes whitespace that keeps line
+    # boundaries: a malformed token after it is reported at its true
+    # line, not shifted up by the comment's dropped internal newlines.
+    text = '{\n  /* block\n     comment */\n  "b": 1 2\n}'
+    with pytest.raises(ValueError) as excinfo:
+        loads(text)
+    assert "line 4" in str(excinfo.value)

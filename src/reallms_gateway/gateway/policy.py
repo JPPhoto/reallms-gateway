@@ -37,7 +37,8 @@ demotion predicate. ``None`` = no health information supplied:
 health-aware strategies rotate the FULL selection-ordered set. When
 supplied, it is forwarded to the policy as a FOURTH argument (the
 wiring passes it only when non-empty); round-robin rotates WITHIN the
-non-demoted subset,
+non-demoted subset and retains the demoted candidates as a tail
+(connection-failure failover only),
 largest-context ignores it.
 """
 
@@ -137,8 +138,12 @@ def _round_robin() -> RoutingPolicy:
     """Stateful rotation policy: rotation state lives in THIS closure
     (the policy instance the wiring constructs per presented-model
     group). When the caller supplies the demoted identity set, rotation
-    runs WITHIN the non-demoted subset; an all-demoted input (or no
-    health information) rotates the FULL selection-ordered set."""
+    runs WITHIN the non-demoted subset and the demoted candidates are
+    RETAINED as a tail - the adapter tries a tail candidate only on
+    connection-level failures (HTTP statuses stay terminal), so a
+    demoted destination remains the fallback instead of being
+    discarded. An all-demoted input (or no health information) rotates
+    the FULL selection-ordered set."""
     count = 0
 
     def rotate(model, candidates, caps, demoted=None):
@@ -146,13 +151,15 @@ def _round_robin() -> RoutingPolicy:
         if not candidates:
             return []
         pool = candidates
+        tail: list[Candidate] = []
         if demoted:
             active = [c for c in candidates if c.base_url not in demoted]
             if active:
                 pool = active
+                tail = [c for c in candidates if c.base_url in demoted]
         start = count % len(pool)
         count += 1
-        return pool[start:] + pool[:start]
+        return pool[start:] + pool[:start] + tail
 
     return rotate
 

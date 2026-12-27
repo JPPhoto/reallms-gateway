@@ -78,18 +78,18 @@ friendly names instead of the backend's raw model IDs.
   regex) and presented under the group name; unmapped IDs pass through under
   their own name.
 - Selects among candidates per presented model with a policy: `precedence`
-  (declared order verbatim), `largest-context` (context-hint sort), or
+  (health, priority, then declaration order), `largest-context` (context-hint sort), or
   `round-robin` (rotation within the non-demoted subset; state per
   model-group / override name - pass-through IDs without an override share
   ONE global rotation instance). Global default plus per-presented-model
   overrides.
-- Fails over at the CONNECT level only: connect errors/timeouts move to the
-  next candidate; read timeouts, HTTP error statuses, and mid-stream failures
-  are relayed verbatim, never failed over.
-- Probes destinations two-speed (advisory only - real requests are never
-  gated by probe state): a relaxed heartbeat over all candidates plus a
-  request-driven top-up of the candidates serving the requested model, and
-  discloses availability changes on topology reload.
+- Tries the next candidate only on a connection error or connect timeout.
+  Each attempt uses that destination's own model ID. Once a destination
+  accepts the connection, the gateway never replays the request.
+- Probes every destination on a heartbeat and refreshes stale candidates
+  for requested models in the background. Probes are advisory by default.
+  With `degradation_policy = "error"`, chat returns 503 immediately when
+  every candidate for the model is marked down.
 - Enforces the credential surface: an optional global upstream key plus
   optional per-model override keys, constant-time compare, secrets from files
   only.
@@ -153,8 +153,8 @@ must still be installed in the venv. Install **is** required for
 `python -m reallms_gateway` (the entry point), unless you run with
 `PYTHONPATH=src` instead.
 
-Runtime deps: FastAPI, Uvicorn, HTTPX. Dev deps: pytest, pytest-asyncio,
-ruff, mypy.
+The gateway requires FastAPI 0.115+, Uvicorn 0.30+ and HTTPX 0.28+.
+The development extras install pytest, pytest-asyncio, Ruff and mypy.
 
 Or skip the local install entirely and run the gateway in Docker: see
 `Docker deployment` below.
@@ -177,19 +177,19 @@ Every knob, per `src/reallms_gateway/config.py` (authoritative):
 | `gateway.port` | `8083` | Bind port, integer 1–65535. |
 | `gateway.max_request_mib` | `16` | Request body size limit (> 0), enforced via Content-Length pre-check AND while streaming when the header is absent (413). |
 | `gateway.body_read_timeout_seconds` | `30.0` | Bound for reading the client request body (slowloris-dribble defense); expiry is a specific 408. Must be positive. |
-| `gateway.connect_timeout_seconds` | `5.0` | Destination connect timeout (> 0), failover-friendly: dead destinations are skipped fast at connect level only (read timeouts, HTTP error statuses, and mid-stream failures are relayed verbatim, never failed over). |
+| `gateway.connect_timeout_seconds` | `5.0` | Time to establish each connection (> 0). A connect timeout moves the request to the next candidate. |
 | `gateway.inference_read_timeout_seconds` | `7200.0` | Read timeout for inference responses (> 0); generous for long generations, per-read for streaming. |
-| `gateway.probe_timeout_seconds` | `5.0` | Per-probe timeout (> 0). Probing is advisory only: real requests are never gated by probe state. |
+| `gateway.probe_timeout_seconds` | `5.0` | Per-probe timeout (> 0). See `degradation_policy` for how probe outcomes affect chat. |
 | `gateway.heartbeat_interval_seconds` | `300.0` | Relaxed heartbeat interval (> 0) over ALL candidates; the first round runs immediately at startup. |
 | `gateway.stale_after_seconds` | `60.0` | Request-driven top-up staleness gate (> 0): a chat request top-probes in the background ONLY the candidates serving the requested model whose last probe ATTEMPT is older than this (or never attempted). |
-| `gateway.degradation_policy` | `hide` | `hide`: `/v1/models` omits presented names whose every candidate is probed down (chat requests for them are still attempted; 503 only if no destination accepts). `error`: the entry stays listed and chat fails fast with 503 on fresh probed-down evidence (operator opt-in). |
-| `gateway.selection_policy` | `precedence` | Selection strategy: `precedence` - declared order verbatim (default pass-through); `largest-context` - deterministic sort by context hint descending (degrades to `precedence` when hints are absent); `round-robin` - stateful rotation WITHIN the non-demoted subset (all candidates probed down -> full-set rotation anyway: real requests are always honored). Round-robin state is per model-group / override name - pass-through IDs (no group, no override) share ONE global rotation instance; in-memory only, and resets on reload/restart. |
+| `gateway.degradation_policy` | `hide` | When all candidates for a model are marked down, `hide` omits the model from `/v1/models` and still attempts chat. With `error`, the model stays listed and chat returns 503 without a connection attempt. |
+| `gateway.selection_policy` | `precedence` | `precedence` orders by health, priority and declaration. `largest-context` prefers larger context hints and falls back to precedence without hints. `round-robin` rotates among non-demoted candidates, or all candidates when all are marked down and `hide` applies. Each group or override has its own rotation. Other pass-through IDs share one rotation. Reload and restart reset rotations. |
 | `gateway.selection_policy_overrides.<presented>` | none | Strategy override for ONE presented-model name (a `[gateway.model_groups]` key, or a pass-through ID): REPLACES the global `selection_policy` for that name. |
 | `gateway.model_groups.<presented>` | none | Presented name -> match pattern (non-empty string). Glob by default: `*` is the wildcard, case-insensitive, anchored (`qwen4*` presents `Qwen4-35B-A3B` as `qwen4`). A `regex:` prefix switches to a raw case-insensitive regex. First matching group wins in declaration order; unmapped destination IDs pass through under their own name. |
 | `gateway.destinations.<id>.base_url` | (required) | Destination origin as seen from the gateway: fixed `http(s)://host[:port]`. Path, query, fragment, and embedded credentials are rejected; default ports are stripped. |
 | `gateway.destinations.<id>.priority` | none | Integer >= 0; lower sorts earlier. Candidates without a declared priority come after prioritized ones, in declaration order. |
 | `gateway.destinations.<id>.models` | none | Seed list of known model IDs (a list of non-empty strings). The presented view and routing work at t=0 from the seed; a successful probe REPLACES the set (probing stays authoritative), a failed probe leaves the seed. The bake writes this key; capability hints (context window, thinking) are NOT persisted by the bake, and a successful probe re-discovers model IDs only - hints never re-enter at runtime. |
-| `gateway.destinations.<id>.api_key_file` | none | Key file for THIS destination (must exist; first nonblank line). Sent to the destination only - never forwarded to other destinations or to clients, never logged. |
+| `gateway.destinations.<id>.api_key_file` | none | The first nonblank line supplies an ASCII key sent only to this destination. Destinations sharing a normalized origin must all use the same key-file path or all omit it. This applies during import, startup and reload. |
 | `gateway.host_check` | `true` | The unauthenticated-mode Host-header defense: a foreign Host (not a loopback literal, not the connected address) gets a 403 (DNS-rebinding guard). Docker bridge port publishing hides the host address from the container socket, so the connected-address match can never hit - a bridge deployment on a firewall-protected LAN sets `false`. Keyed mode is unaffected (bearer auth stays the defense). |
 | `gateway.log_level` | `INFO` | Logging verbosity for the root and uvicorn loggers: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`, matched case-insensitively and normalized to uppercase. The per-request families (the uvicorn access log, the httpx request traces) emit ONLY at `DEBUG` and are silenced at `INFO` and above. Applied at serve time and re-applied on a committed SIGHUP reload; an aborted reload leaves the level untouched. |
 | `gateway.upstream.api_key_file` | none | Global upstream (client-facing) key file. OPTIONAL for every bind; an exposed bind logs a startup WARNING regardless of the key (the key is the mitigation, not a condition). |
@@ -200,18 +200,15 @@ Secrets come from files only (first nonblank line), never inline, never
 
 ### Two-speed probing
 
-Probing runs at two speeds. The relaxed heartbeat (`heartbeat_interval_seconds`,
-default 300.0) probes every candidate in the background; the first round runs
-immediately at startup. On top of that, a chat request top-probes in the
-background ONLY the candidates serving the requested model whose last probe
-attempt is older than `stale_after_seconds` (default 60.0) or was never made -
-a server that only hosts models nobody requests is not probed. Both speeds
-share one in-flight dedup set keyed by candidate identity (normalized base
-URL), so a server is never probed twice concurrently, and destination ids
-sharing a base URL are deduplicated per round. A successfully served request
-promotes its serving candidate to alive immediately (capability hints
-preserved). Probing stays advisory: top-up scheduling never blocks or
-fails the request, and probe state never gates admission.
+The first heartbeat runs immediately at startup. It checks every destination
+again every `heartbeat_interval_seconds` (default 300). Chat also schedules
+background checks for candidates serving the requested model if their last
+probe attempt was more than `stale_after_seconds` ago (default 60), or they
+have never been probed. Only one probe per normalized origin runs at a time.
+
+Chat does not wait for a new probe. The `error` policy uses existing probe
+results for the all-down decision. A successful chat immediately marks its
+destination alive, even if an earlier probe times out later.
 
 ### API-key setup
 
@@ -255,13 +252,14 @@ fails the request, and probe state never gates admission.
   comments survive), written atomically (temp file in the same directory +
   rename). Nothing to append leaves the file untouched, so re-running a
   bake is a byte-identical no-op. The merged file is validated (parsed +
-  schema-checked, exactly like a serve start) BEFORE it replaces anything -
-  a refusal leaves the original intact. Concurrent bakes on the same file
-  are last-writer-wins: every write is atomic (no corruption), but the
-  losing bake's appended blocks are lost - re-run the lost bake to
-  recover them. Any failure (malformed/missing opencode file, invalid
-  provider, write error) leaves the original file intact and
-  exits 2 naming the problem.
+  schema-checked, exactly like a serve start) BEFORE it replaces anything:
+  a refusal leaves the original intact and exits 2 naming the problem.
+  The replace is the commit point - once the file is replaced the bake has
+  succeeded, and a later reporting failure does not undo it. Concurrency
+  limit for ANY writer: a bake or an editor that changes the file between
+  the bake's read and its replace is overwritten (last-writer-wins). Every
+  write is atomic (no corruption), but the losing writer's changes are
+  lost - re-run the lost bake to recover them.
 
   After a successful bake, serve normally (`--config config.toml` alone):
   the baked destinations are ordinary declared destinations.
@@ -293,12 +291,8 @@ probe_timeout_seconds = 5.0
 heartbeat_interval_seconds = 300.0
 stale_after_seconds = 60.0
 degradation_policy = "hide"
-# Selection strategy (default shown): precedence = declared order
-# verbatim; largest-context = context-hint sort (degrades to precedence
-# without hints); round-robin = rotation within the non-demoted subset
-# (state per model-group / override name; pass-through IDs without an
-# override share ONE global rotation instance;
-# in-memory, resets on reload/restart).
+# Precedence orders by health, priority and declaration.
+# Alternatives are largest-context and round-robin.
 selection_policy = "precedence"
 
 # Per-presented-model strategy override: REPLACES the global default
@@ -419,7 +413,15 @@ reallms-gateway --config config.toml
   opencode inputs are a bake-time concern); the new state is built
   first and swapped in atomically (in-flight requests finish on the old
   state). A malformed config or a missing key file keeps the old state
-  (fail-safe, logged).
+  (fail-safe, logged). The listener bind is restart-only: a reload that
+  changes `host` or `port` is refused (the old listener keeps serving
+  under the old configuration - the socket lives outside the swappable
+  state), so restart to move the bind. The body limits and request
+  timeouts (`max_request_mib`, `body_read_timeout_seconds`,
+  `connect_timeout_seconds`, `inference_read_timeout_seconds`) are
+  reloadable: a committed reload applies the new values to subsequent
+  requests (in-flight requests finish on the values they admitted
+  with).
 - Start it before pointing OpenCode at it; stop with Ctrl-C (uvicorn's
   graceful shutdown; the app lifespan stops the probe scheduler and removes
   the SIGHUP handler where one was registered).
@@ -429,7 +431,7 @@ reallms-gateway --config config.toml
 
 | Endpoint | Auth | Behavior |
 |---|---|---|
-| `POST /v1/chat/completions` | upstream key: per-model override if set, else the global key (no-auth: none) | Both `stream` modes accepted; the request `model` field is rewritten to the destination's ID and the response back to the presented name; SSE relayed line-by-line, byte-faithful except each complete `data:` line's `model` field; connect-level failover across candidates. |
+| `POST /v1/chat/completions` | Per-model override if set, otherwise the global key if configured | Each attempt sends that destination's model ID. The gateway restores the presented name in buffered JSON and complete SSE `data:` lines. |
 | `GET /v1/models` | global upstream key (no-auth: none) | Presented view: mapped groups + pass-throughs; OpenAI-shaped `{object:"list",data:[…]}` with the additive capability fields `context_window`/`thinking` when hints exist; `degradation_policy = "hide"` omits all-probed-down entries. |
 
 Unknown routes → 404; known path + wrong method → 405. No backend management
@@ -580,17 +582,17 @@ to be readable inside the container.
   restores models or snapshots. Chat assumes the destination already has the
   model loaded; otherwise the destination's own error surfaces. Prompt-cache
   and slot behavior belong to the backends.
-- **Failover is connect-level only.** Read timeouts, HTTP error statuses, and
-  mid-stream failures are relayed verbatim, never failed over (a half-streamed
-  response cannot be rewound).
+- **Failover is connect-level only.** Destination HTTP errors keep their status
+  and body. The gateway maps read timeouts to 504 and other transport failures
+  to 502. Once streaming starts, it sends one terminal error event instead of
+  changing the HTTP status. See the [wire contract](docs/compatibility.md).
 - **Round-robin state is in-memory**, per model-group / override name
   (pass-through IDs without an override share ONE global rotation
   instance), and resets on reload/restart. No persistence, no sharing
   across processes.
-- **Probing is advisory.** Probe state drives the presented view
-  (degradation policy) and availability disclosure only; real requests are
-  never rejected on probe state alone (all-candidates-down → 503 when no
-  destination accepts the request at all).
+- **Probing is advisory by default.** Precedence and round-robin keep
+  demoted candidates available for connect failover. Only the opt-in
+  `error` policy rejects chat when all candidates are marked down.
 - **One SDK provider carries one apiKey.** Mixed global/override credential
   deployments need a second provider entry (see above).
 - **Single worker, single process.** No horizontal scaling, no load balancing.
@@ -629,14 +631,14 @@ to be readable inside the container.
 - **413 / 408 on request bodies**: the body-size discipline. Raise
   `max_request_mib` for legitimately large payloads; raise
   `body_read_timeout_seconds` for legitimately slow uploaders.
-- **503 with an OpenAI-style error body**: every candidate failed at connect
-  level (all destinations down/unreachable), or `degradation_policy = "error"`
-  rejected the request on fresh probed-down evidence. Check the destinations'
-  URLs and reachability from the gateway host.
-- **Slow or failed inference**: read timeouts and error statuses are relayed
-  verbatim (never failed over) - the destination's own problem, surfaced
-  honestly. Tune `inference_read_timeout_seconds` only if the gateway's
-  per-read deadline cuts off long generations.
+- **503 with an OpenAI-style error body.** Check the requested model name,
+  destination URLs, connectivity and key files. With
+  `degradation_policy = "error"`, chat also returns 503 when all candidates
+  are marked down. `stale_after_seconds` schedules a new check without
+  clearing that status.
+- **Slow or failed inference.** A gateway read timeout produces a 504 error.
+  Increase `inference_read_timeout_seconds` only if the per-read deadline
+  cuts off long generations. Check the destination for HTTP errors it returned.
 - **SIGHUP reload did nothing**: a malformed config file or a missing
   key file keeps the OLD state (fail-safe by design); the reason is logged.
   Fix the file and send SIGHUP again.

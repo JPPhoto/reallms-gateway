@@ -17,6 +17,43 @@ MINIMAL = """
 [gateway]
 """
 
+PARSER_LIMIT_MARKER = "987654321"
+PARSER_LIMIT_CASES = [
+    pytest.param(
+        MINIMAL
+        + '[gateway.model_groups]\nq = "regex:a{'
+        + PARSER_LIMIT_MARKER * 500
+        + '}"\n',
+        "pattern repetition count is out of range",
+        id="regex-integer",
+    ),
+    pytest.param(
+        MINIMAL + "connect_timeout_seconds = " + PARSER_LIMIT_MARKER * 500 + "\n",
+        "value exceeds parser limits",
+        id="toml-integer",
+    ),
+    pytest.param(
+        MINIMAL
+        + "models = "
+        + "[" * 1500
+        + f'"{PARSER_LIMIT_MARKER}"'
+        + "]" * 1500
+        + "\n",
+        "value exceeds parser limits",
+        id="toml-array",
+    ),
+    pytest.param(
+        MINIMAL
+        + '[gateway.model_groups]\nq = "regex:'
+        + "(" * 1500
+        + PARSER_LIMIT_MARKER
+        + ")" * 1500
+        + '"\n',
+        "pattern nesting is too deep",
+        id="regex-nesting",
+    ),
+]
+
 
 def write(tmp_path: Path, text: str = MINIMAL, *, keys: bool = True) -> Path:
     if keys:
@@ -161,6 +198,128 @@ models = ["m1", "m2"]
     )
     config = load_config(write(tmp_path, text, keys=False))
     assert config.destinations["main"].models == ("m1", "m2")
+
+
+# -- key-file decoding + conversion overflow: refuse at the boundary ---------
+
+_CONTENT_MARKER = "MARKER-KEY-CONTENT"
+
+
+def _dest_config(key_ref: str = "dest-key.txt") -> str:
+    return (
+        MINIMAL
+        + f"""
+[gateway.destinations.main]
+base_url = "http://dest.invalid:8080"
+api_key_file = "{key_ref}"
+"""
+    )
+
+
+def test_upstream_key_invalid_utf8_is_config_error(tmp_path):
+    # Explicit key decoding: a client key file with invalid UTF-8 bytes
+    # is a clean ConfigError (the exit-2 class in BOTH CLI modes), never
+    # a UnicodeDecodeError escaping the loader - and the message never
+    # quotes file content.
+    (tmp_path / "upstream-key.txt").write_bytes(
+        b"first-line\n" + _CONTENT_MARKER.encode() + b"\x80\n"
+    )
+    text = MINIMAL + '\n[gateway.upstream]\napi_key_file = "upstream-key.txt"\n'
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(write(tmp_path, text, keys=False))
+    assert _CONTENT_MARKER not in str(excinfo.value)
+
+
+def test_destination_key_invalid_utf8_refused_at_load(tmp_path):
+    # A destination key file with invalid bytes is refused at load /
+    # assembly with a sanitized error - never an HTTP 500 at request
+    # time.
+    (tmp_path / "dest-key.txt").write_bytes(b"\xff\xfe" + _CONTENT_MARKER.encode())
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(write(tmp_path, _dest_config(), keys=False))
+    assert _CONTENT_MARKER not in str(excinfo.value)
+
+
+def test_destination_key_bom_refused_at_load(tmp_path):
+    # A UTF-8 byte-order mark is refused at the boundary too: the BOM
+    # is not header-encodable and would fail at request time.
+    (tmp_path / "dest-key.txt").write_bytes("\ufeffdest-secret\n".encode("utf-8"))
+    with pytest.raises(ConfigError, match="byte-order mark"):
+        load_config(write(tmp_path, _dest_config(), keys=False))
+
+
+def test_destination_key_non_ascii_not_header_encodable_refused(tmp_path):
+    # The key is sent as an HTTP header value (ASCII-encodable at the
+    # HTTP client layer): a valid-UTF-8 but non-ASCII key would fail at
+    # request time - refuse at the boundary instead.
+    (tmp_path / "dest-key.txt").write_text("café-secret\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(write(tmp_path, _dest_config(), keys=False))
+
+
+def test_blank_destination_key_file_still_loads(tmp_path):
+    # A blank key file is NOT a load-time error: the request-time
+    # fail-closed 503 semantics stay. The boundary refuses only keys
+    # that cannot be SENT (undecodable, BOM, non-encodable).
+    (tmp_path / "dest-key.txt").write_text("\n  \n")
+    config = load_config(write(tmp_path, _dest_config(), keys=False))
+    assert config.destinations["main"].api_key_file == tmp_path / "dest-key.txt"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "body_read_timeout_seconds",
+        "connect_timeout_seconds",
+        "probe_timeout_seconds",
+    ],
+)
+def test_oversized_timeout_is_config_error(tmp_path, key):
+    # An oversized integer timeout overflows float() at conversion:
+    # validate the converted value at the boundary (clean ConfigError)
+    # instead of letting an OverflowError escape.
+    text = MINIMAL.replace("[gateway]", f"[gateway]\n{key} = {10**400}")
+    with pytest.raises(ConfigError, match=key):
+        load_config(write(tmp_path, text))
+
+
+def test_oversized_max_request_mib_is_config_error(tmp_path):
+    # max_request_mib as a huge float: the byte conversion overflows
+    # (the product is infinite) - clean ConfigError, not OverflowError.
+    text = MINIMAL.replace("[gateway]", "[gateway]\nmax_request_mib = 1e308")
+    with pytest.raises(ConfigError, match="max_request_mib"):
+        load_config(write(tmp_path, text))
+
+
+def test_regex_repetition_overflow_is_config_error(tmp_path):
+    # A repetition count beyond the regex engine's limit raises
+    # OverflowError at compile time - caught at the configuration
+    # boundary (clean ConfigError naming the group).
+    text = MINIMAL + '\n[gateway.model_groups]\nq = "regex:a{4294967296}"\n'
+    with pytest.raises(ConfigError, match="repetition"):
+        load_config(write(tmp_path, text))
+
+
+@pytest.mark.parametrize("text,diagnostic", PARSER_LIMIT_CASES)
+@pytest.mark.parametrize("mode", ["serve", "import"])
+def test_cli_config_parser_limits_exit_2(tmp_path, capsys, text, diagnostic, mode):
+    from reallms_gateway import __main__ as entry
+
+    path = write(tmp_path, text, keys=False)
+    original = path.read_bytes()
+    args = ["--config", str(path)]
+    if mode == "import":
+        opencode = tmp_path / "oc.json"
+        opencode.write_text("{}\n")
+        args.extend(["--merge-opencode-config", str(opencode)])
+
+    assert entry.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("configuration error:")
+    assert diagnostic in captured.err
+    assert PARSER_LIMIT_MARKER not in captured.err
+    assert path.read_bytes() == original
 
 
 def test_destination_models_default_and_empty_list(tmp_path):

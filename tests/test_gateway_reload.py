@@ -12,6 +12,10 @@ sleep-based timing):
 - Fail-safe retention: malformed config / missing key file -> the OLD
   state keeps serving and the error is logged naming the file
   (startup stays fail-fast; reload never breaks a live gateway).
+- Bind refusal: a reload changing the listener host/port is refused
+  BEFORE the swap (the socket lives outside the swappable state); the
+  old state keeps serving with its old authentication; credentials-only
+  reloads still commit.
 - Seeded destinations (the ``models`` key) are FIRST-CLASS - they
   survive a reload rebuild and route + list like any declared ones.
 - Strategy instances rebuilt: round-robin rotation state RESETS
@@ -44,13 +48,16 @@ import asyncio
 import logging
 import os
 import signal
+from dataclasses import replace
 from typing import ClassVar
 
 import httpx
 import pytest
 from gateway_stream_fakes import gated_stream_handler
+from test_config import PARSER_LIMIT_CASES, PARSER_LIMIT_MARKER
 from test_gateway_mapping import MINIMAL
 from test_gateway_mapping import write_config as write_base_config
+from test_gateway_upstream import _recording_send_chat
 from test_gateway_wiring import (
     _assert_info_knob_gate,
     _chat,
@@ -208,6 +215,44 @@ api_key_file = "gw.key"
 """
 )
 
+# bind + credentials v1: wildcard bind on a non-default port, global key,
+# TINY body cap (the started listener's settings)
+BIND_KEY_V1 = (
+    MINIMAL
+    + """
+host = "0.0.0.0"
+port = 9111
+max_request_mib = 0.001
+
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+models = ["Qwen4-A"]
+
+[gateway.upstream]
+api_key_file = "gw.key"
+"""
+)
+
+# v2 moving the bind: loopback + a different port, NO key, LARGER cap
+NEWBIND_V2 = (
+    MINIMAL
+    + """
+host = "127.0.0.1"
+port = 9222
+max_request_mib = 16
+
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d2]
+base_url = "http://d2.invalid:2"
+models = ["Qwen4-B"]
+"""
+)
+
 # v2 referencing a key file that was NEVER written (fail-safe row)
 MISSING_KEY_V2 = (
     MINIMAL
@@ -224,12 +269,50 @@ api_key_file = "missing.key"
 """
 )
 
+# limits-only variants: IDENTICAL topology (d1, qwen4, same bind) - a
+# reload between them changes ONLY the body cap, the body-read budget
+# and the destination-call timeouts
+LIMITS_V1 = (
+    MINIMAL
+    + """
+max_request_mib = 16
+body_read_timeout_seconds = 30.0
+connect_timeout_seconds = 11.0
+inference_read_timeout_seconds = 22.0
+
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+models = ["Qwen4-A"]
+"""
+)
+
+LIMITS_V2 = (
+    MINIMAL
+    + """
+max_request_mib = 0.001
+body_read_timeout_seconds = 0.05
+connect_timeout_seconds = 33.0
+inference_read_timeout_seconds = 44.0
+
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+models = ["Qwen4-A"]
+"""
+)
+
 
 def _state_for(config_path) -> AppState:
     """State built through the SAME assembly the startup/reload use
-    (load -> seeded registry)."""
-    state, _config = entry._assemble(config_path)
-    return AppState(current=state)
+    (load -> seeded registry); the box records the config's bind, the
+    way serve does (the listener refuses a bind change on reload)."""
+    state, config = entry._assemble(config_path)
+    return AppState(current=state, host=config.host, port=config.port)
 
 
 def _error_records(caplog, needle: str) -> list[str]:
@@ -519,6 +602,19 @@ async def test_reload_malformed_config_keeps_old_state(tmp_path, caplog):
     assert _error_records(caplog, str(config_path))
 
 
+@pytest.mark.parametrize("text,diagnostic", PARSER_LIMIT_CASES)
+async def test_reload_config_parser_limits_keep_old_state(
+    tmp_path, caplog, text, diagnostic
+):
+    config_path, state, app = _fail_safe_fixture(tmp_path)
+    old_registry = state.current.registry
+    config_path.write_text(text)
+    assert await entry._reload_gateway(state, str(config_path)) is False
+    await _assert_old_state_serves(state, app, old_registry)
+    assert _error_records(caplog, diagnostic)
+    assert PARSER_LIMIT_MARKER not in caplog.text
+
+
 async def test_reload_missing_key_file_keeps_old_state(tmp_path, caplog):
     _config_path, state, app = _fail_safe_fixture(tmp_path)
     old_registry = state.current.registry
@@ -529,6 +625,85 @@ async def test_reload_missing_key_file_keeps_old_state(tmp_path, caplog):
     await _assert_old_state_serves(state, app, old_registry)
     # the error is logged naming the key file (via the config error)
     assert _error_records(caplog, str(tmp_path / "missing.key"))
+
+
+async def test_reload_refused_on_invalid_utf8_key_file_keeps_old_state(
+    tmp_path, caplog
+):
+    # A reload whose replacement config points at a client key file
+    # with invalid UTF-8 bytes: refused cleanly (the boundary decodes
+    # explicitly), the OLD state keeps serving, and the abort log names
+    # the file without quoting content - never a raw UnicodeDecodeError.
+    _, state, app = _fail_safe_fixture(tmp_path)
+    old_registry = state.current.registry
+    bad_key = tmp_path / "bad.key"
+    bad_key.write_bytes(b"MARKER-KEYCONTENT\x80\n")
+    v2_path = tmp_path / "config-v2.toml"
+    v2_path.write_text(
+        MINIMAL
+        + """
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+models = ["Qwen4-A"]
+
+[gateway.upstream]
+api_key_file = "bad.key"
+"""
+    )
+    caplog.set_level(logging.ERROR)
+    assert await entry._reload_gateway(state, str(v2_path)) is False
+    await _assert_old_state_serves(state, app, old_registry)
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    joined = "\n".join(errors)
+    assert "bad.key" in joined
+    assert "MARKER-KEYCONTENT" not in joined
+    assert "UnicodeDecodeError" not in joined
+
+
+async def test_reload_error_log_omits_url_query_marker(tmp_path, caplog):
+    # A reload whose replacement config carries a query marker in a
+    # destination base_url is refused (fail-safe retention) and the
+    # abort log must NOT echo the marker.
+    _, state, app = _fail_safe_fixture(tmp_path)
+    old_registry = state.current.registry
+    v2_path = tmp_path / "config-v2.toml"
+    v2_path.write_text(
+        MINIMAL
+        + "\n[gateway.destinations.d2]\n"
+        + 'base_url = "http://d2.invalid:2/?tok=MARKER-RELOAD"\n'
+    )
+    caplog.set_level(logging.ERROR)
+    assert await entry._reload_gateway(state, str(v2_path)) is False
+    await _assert_old_state_serves(state, app, old_registry)
+    errors = " ".join(r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+    assert "MARKER-RELOAD" not in errors
+
+
+async def test_reload_checks_destination_host_with_httpx(tmp_path, caplog):
+    config_path, state, _app = _fail_safe_fixture(tmp_path)
+    old_registry = state.current.registry
+    config_path.write_text(V1.replace("d1.invalid", "☃.invalid"), encoding="utf-8")
+    assert await entry._reload_gateway(state, str(config_path)) is False
+    assert state.current.registry is old_registry
+    assert _error_records(caplog, "invalid base URL")
+    assert "Invalid IDNA hostname" not in caplog.text
+
+    config_path.write_text(V1.replace("d1.invalid", "démo.invalid"), encoding="utf-8")
+    assert await entry._reload_gateway(state, str(config_path)) is True
+    contacted = []
+
+    def capture(request):
+        contacted.append(request.url.raw_host)
+        return _ok(request)
+
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(capture))
+    async with _client(app) as client:
+        response = await client.post("/v1/chat/completions", json=_chat())
+    assert response.status_code == 200
+    assert contacted == [b"xn--dmo-bma.invalid"]
 
 
 # -- (e2) seeded destinations are first-class across reload ----------------------
@@ -1098,3 +1273,236 @@ async def test_committed_reload_gates_per_request_families(tmp_path, caplog):
     finally:
         _restore_logger_levels(saved)
         root.setLevel(previous_root)
+
+
+# -- the listener bind is restart-only: a reload moving it is refused ------------
+
+
+async def test_reload_refused_on_bind_change_keeps_old_state(
+    monkeypatch, tmp_path, caplog
+):
+    # The socket lives OUTSIDE the swappable state: uvicorn keeps the
+    # bind it started with. A reload that moves host/port must be
+    # refused BEFORE any swap - otherwise the state swaps under a
+    # listener still bound to the old address, and credentials can drop
+    # while the old listener stays exposed.
+    from reallms_gateway.gateway import probe as probe_module
+
+    del _CountingScheduler.instances[:]
+    monkeypatch.setattr(probe_module, "ProbeScheduler", _CountingScheduler)
+    (tmp_path / "gw.key").write_text(GW_KEY + "\n")
+    config_path = write_base_config(tmp_path, BIND_KEY_V1)
+    state = _state_for(config_path)
+    # the started body limit (the app captures the CONFIGURED value at
+    # startup, the way serve wires it)
+    from reallms_gateway.config import load_config
+
+    started_config = load_config(str(config_path))
+    # the started scheduler stands in for the running probe loop
+    state.scheduler_started = True
+    app = create_gateway_app(
+        state=state,
+        transport=httpx.MockTransport(_ok),
+        max_request_bytes=started_config.max_request_bytes,
+    )
+    old_snapshot = state.current
+    old_scheduler = old_snapshot.scheduler
+    async with _client(app) as client:
+        # keyed deployment: unauthenticated listing -> 401
+        r = await client.get("/v1/models")
+        assert r.status_code == 401
+        # the replacement config moves the bind AND drops the key
+        v2_path = tmp_path / "config-v2.toml"
+        v2_path.write_text(NEWBIND_V2)
+        caplog.set_level(logging.ERROR)
+        # the refusal: no swap, the old state keeps serving
+        assert await entry._reload_gateway(state, str(v2_path)) is False
+        # the OLD authentication survives the refusal: unauthenticated
+        # listing is STILL 401 (the key was never dropped)
+        r = await client.get("/v1/models")
+        assert r.status_code == 401
+        assert state.current is old_snapshot
+        # the OLD body limit survives: a body over the STARTED cap is
+        # still 413 (the v2 cap is larger - a reloaded cap would
+        # accept it)
+        r = await client.post(
+            "/v1/chat/completions",
+            content=b"x" * 4096,
+            headers={"Content-Type": "application/json"},
+        )
+        assert r.status_code == 413
+    # the old scheduler was NOT stopped (the refusal touches nothing;
+    # the replacement scheduler the refused build assembled was never
+    # started)
+    assert isinstance(old_scheduler, _CountingScheduler)
+    assert old_scheduler.stops == 0
+    assert all(inst.starts == 0 for inst in _CountingScheduler.instances)
+    # the refusal names the settings that require a restart
+    assert _error_records(caplog, "host/port")
+    assert _error_records(caplog, "restart")
+
+
+async def test_reload_credentials_only_still_swaps(tmp_path):
+    # the refusal is scoped to the listener bind ONLY: a reload that
+    # changes credentials but NOT host/port commits exactly as before.
+    config_path = write_base_config(tmp_path, V1)
+    state = _state_for(config_path)
+    app = create_gateway_app(state=state, transport=httpx.MockTransport(_ok))
+    (tmp_path / "gw.key").write_text(GW_KEY + "\n")
+    v2_path = tmp_path / "config-v2.toml"
+    v2_path.write_text(KEY_V1)  # same bind, credentials ADDED
+    assert await entry._reload_gateway(state, str(v2_path)) is True
+    async with _client(app) as client:
+        # the new credentials are live: unauthenticated -> 401
+        r = await client.get("/v1/models")
+        assert r.status_code == 401
+        r = await client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {GW_KEY}"}
+        )
+        assert r.status_code == 200
+
+
+# -- body limits + request timeouts ride the per-request snapshot: a
+# limits-only reload applies them to subsequent requests -------------------------
+
+
+class _GatedScheduler:
+    """Fake scheduler whose top_up blocks on an event: it parks the
+    request between the state read and the admission snapshot, so a
+    reload can land WHILE the request is in flight (deterministic,
+    event-driven - no sleep timing)."""
+
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+    async def top_up(self, candidates):
+        self.entered.set()
+        await self.release.wait()
+
+
+def _limits_app(tmp_path, config_text):
+    """Serve-shaped limits app: the state from the config + the
+    started values on the app call (the way the entry point wires
+    them). Returns (config_path, state, app)."""
+    from reallms_gateway.config import load_config
+
+    config_path = write_base_config(tmp_path, config_text)
+    state = _state_for(config_path)
+    started = load_config(str(config_path))
+    app = create_gateway_app(
+        state=state,
+        transport=httpx.MockTransport(_ok),
+        max_request_bytes=started.max_request_bytes,
+        body_read_timeout_seconds=started.body_read_timeout_seconds,
+        connect_timeout_seconds=started.gateway_connect_timeout_seconds,
+        inference_read_timeout_seconds=started.gateway_inference_read_timeout_seconds,
+    )
+    return config_path, state, app
+
+
+async def _reload_limits_v2(tmp_path, state) -> bool:
+    """Write the limits-only v2 config (same topology, new limits)
+    beside the started config and reload onto it. Returns the reload
+    verdict."""
+    v2_path = tmp_path / "config-v2.toml"
+    v2_path.write_text(LIMITS_V2)
+    return await entry._reload_gateway(state, str(v2_path))
+
+
+async def test_limits_only_reload_applies_new_body_cap(tmp_path):
+    # a limits-only reload (same topology, TINY new cap) must apply
+    # to SUBSEQUENT requests: the oversize body is refused under the
+    # NEW cap (the old cap accepted it).
+    _config_path, state, app = _limits_app(tmp_path, LIMITS_V1)
+    async with _client(app) as client:
+        assert await _reload_limits_v2(tmp_path, state) is True
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_chat("qwen4", messages=[{"role": "user", "content": "x" * 2000}]),
+        )
+        assert r.status_code == 413
+
+
+async def test_limits_only_reload_applies_new_call_timeouts(tmp_path, monkeypatch):
+    # a limits-only reload must apply to SUBSEQUENT requests: the
+    # outbound destination call carries the NEW connect/read timeouts
+    # (the previous values stay on in-flight requests only).
+    _config_path, state, app = _limits_app(tmp_path, LIMITS_V1)
+    recorded: dict = {}
+    monkeypatch.setattr(
+        "reallms_gateway.gateway.upstream.send_chat",
+        _recording_send_chat(recorded),
+    )
+    async with _client(app) as client:
+        assert await _reload_limits_v2(tmp_path, state) is True
+        r = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+        assert r.status_code == 200
+        assert recorded == {"connect": 33.0, "read": 44.0}
+
+
+async def test_limits_only_reload_applies_new_body_read_timeout(tmp_path):
+    # the body-read budget is reloadable too: a body that dribbles
+    # past the NEW (tiny) budget gets the 408 (the OLD budget would
+    # have waited it out).
+    _config_path, state, app = _limits_app(tmp_path, LIMITS_V1)
+
+    async def slow_body():
+        yield b'{"model": "qwen4", "messages": []'
+        await asyncio.sleep(1.0)  # completes only under the OLD budget
+        yield b"}"
+
+    async with _client(app) as client:
+        assert await _reload_limits_v2(tmp_path, state) is True
+        r = await client.post("/v1/chat/completions", content=slow_body())
+        assert r.status_code == 408
+
+
+async def test_inflight_request_keeps_admitted_limits(tmp_path, monkeypatch):
+    # the in-flight freeze: a request admitted under the OLD limits
+    # keeps them across a concurrent reload (the limits travel in the
+    # admission snapshot like the candidate set); SUBSEQUENT requests
+    # ride the reloaded limits.
+    _config_path, state, app = _limits_app(tmp_path, LIMITS_V1)
+    gated = _GatedScheduler()
+    state.current = replace(state.current, scheduler=gated)
+    recorded_inflight: dict = {}
+    monkeypatch.setattr(
+        "reallms_gateway.gateway.upstream.send_chat",
+        _recording_send_chat(recorded_inflight),
+    )
+    async with _client(app) as client:
+
+        async def request():
+            return await client.post("/v1/chat/completions", json=_chat("qwen4"))
+
+        task = asyncio.create_task(request())
+        try:
+            # the request is parked between the state read and the
+            # admission snapshot; the reload lands WHILE it is in
+            # flight
+            await asyncio.wait_for(gated.entered.wait(), timeout=10.0)
+            assert await _reload_limits_v2(tmp_path, state) is True
+            gated.release.set()
+            r = await asyncio.wait_for(task, timeout=10.0)
+        finally:
+            if not task.done():
+                task.cancel()
+        assert r.status_code == 200
+        # the in-flight request completed on its ADMITTED limits
+        assert recorded_inflight == {"connect": 11.0, "read": 22.0}
+        # a SUBSEQUENT request rides the reloaded limits
+        recorded_next: dict = {}
+        monkeypatch.setattr(
+            "reallms_gateway.gateway.upstream.send_chat",
+            _recording_send_chat(recorded_next),
+        )
+        r = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+        assert r.status_code == 200
+        assert recorded_next == {"connect": 33.0, "read": 44.0}

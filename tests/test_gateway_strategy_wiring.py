@@ -6,9 +6,11 @@ Covers (deterministic: injected fakes only, no sleeps/clocks):
 - Health at the seam: the registry's health-demotion predicate is
   the SINGLE SOURCE OF TRUTH (exported, reused - never reimplemented);
   round-robin supplied demoted identities rotates WITHIN the
-  non-demoted subset; all-demoted -> full-set rotation (the fallback);
-  demoted=None / empty -> full-set rotation (the default behavior);
-  largest-context is unaffected by the health input.
+  non-demoted subset and retains the demoted candidates as a tail
+  (tried only on connection-level failures); all-demoted -> full-set
+  rotation (the fallback); demoted=None / empty -> full-set rotation
+  (the default behavior); largest-context is unaffected by the health
+  input.
 - Assembly: ``_selection_policies`` builds ONE round-robin instance per
   presented-model name (state isolation: two groups rotate
   independently); precedence/largest-context are stateless (shared);
@@ -89,16 +91,21 @@ def test_is_demoted_predicate_matches_select_candidates_demotion():
 # -- policy level: round-robin + the demoted input -------------------------------
 
 
-def test_round_robin_rotates_within_non_demoted_subset():
+def test_round_robin_rotates_within_non_demoted_subset_with_demoted_tail():
     a, b, c = _candidate("a"), _candidate("b"), _candidate("c")
     policy = build_selection_policy("round-robin")
     demoted = frozenset({b.base_url})
     r1 = apply_policy(policy, "m", [a, b, c], {}, demoted)
     r2 = apply_policy(policy, "m", [a, b, c], {}, demoted)
-    assert r1 == [a, c]  # offset 0 within the non-demoted subset
-    assert r2 == [c, a]  # rotation advances WITHIN the subset
+    assert r1 == [a, c, b]  # rotation within the non-demoted subset ...
+    assert r2 == [c, a, b]  # ... advancing within it; the demoted tail last
     # the demoted candidate never leads while a healthy one exists
-    assert all(x is not b for x in r1 + r2)
+    assert r1[0] is not b
+    assert r2[0] is not b
+    # ... but it is RETAINED as the failover tail: the adapter tries it
+    # only on connection-level failures (HTTP statuses stay terminal)
+    assert r1[-1] is b
+    assert r2[-1] is b
 
 
 def test_round_robin_all_demoted_falls_back_to_full_set_rotation():
@@ -141,6 +148,124 @@ def test_largest_context_unaffected_by_demoted_input():
     )
     assert without == [b, a, c]
     assert with_demoted == without  # health input changes nothing
+
+
+# -- full request: the demoted tail is failover, not exclusion ----------------
+
+
+def _tail_failover_registry():
+    """Tail-failover fixture: two destinations serve the SAME presented
+    ID; d2 carries an earlier failed probe (DEAD health) but can still
+    serve - health is ADVISORY, real requests are always honored."""
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://d1.invalid:1", priority=0),
+            Destination(id="d2", base_url="http://d2.invalid:2", priority=1),
+        ]
+    )
+    registry.update_models("http://d1.invalid:1", {"Qwen4-A": {}})
+    registry.update_models("http://d2.invalid:2", {"Qwen4-A": {}})
+    registry.set_health(
+        "http://d2.invalid:2", CandidateHealth(state=HEALTH_DEAD, last_attempt=1.0)
+    )
+    return registry
+
+
+def _tail_failover_handler(success: httpx.Response):
+    """Transport for the tail-failover fixture: d1 refuses at connect
+    level (the only failover trigger); d2 answers with ``success``.
+    Returns (handler, contacted-hosts)."""
+    contacted: list = []
+
+    def handler(request):
+        contacted.append(request.url.host)
+        if request.url.host == "d1.invalid":
+            raise httpx.ConnectError("connection refused", request=request)
+        return success
+
+    return handler, contacted
+
+
+def _tail_failover_app(registry, handler, *, round_robin: bool = False):
+    """One-group (qwen4) app over the tail-failover fixture: the
+    round-robin policy when ``round_robin``, the precedence
+    pass-through (no selection policy) otherwise."""
+    policy = build_selection_policy("round-robin") if round_robin else None
+    return create_gateway_app(
+        registry,
+        {"qwen4": "qwen4*"},
+        transport=httpx.MockTransport(handler),
+        selection_policy=policy,
+    )
+
+
+async def test_precedence_tries_the_demoted_destination_control():
+    # Control for the round-robin tail behavior: under `precedence` (no
+    # health subsetting) both destinations are tried and the request is
+    # served - the defect was round-robin EXCLUDING the demoted
+    # candidate, not the failover machinery.
+    registry = _tail_failover_registry()
+    handler, contacted = _counting_handler(refuse_host="d1.invalid")
+    app = _tail_failover_app(registry, handler)
+    async with _client(app) as client:
+        r = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+    assert r.status_code == 200
+    assert contacted == ["d1.invalid", "d2.invalid"]
+
+
+async def test_round_robin_tail_fails_over_on_connect_failure():
+    # Complete request over the tail-failover fixture: identical IDs;
+    # d1 fails at connect level; d2 - demoted by an earlier failed
+    # probe but able to serve - is RETAINED as the tail and answers.
+    # Pre-fix the policy dropped d2 entirely: d1 alone -> 503.
+    registry = _tail_failover_registry()
+    handler, contacted = _counting_handler(refuse_host="d1.invalid")
+    app = _tail_failover_app(registry, handler, round_robin=True)
+    async with _client(app) as client:
+        r = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+    assert r.status_code == 200  # pre-fix: 503 (d1 alone)
+    assert contacted == ["d1.invalid", "d2.invalid"]
+
+
+async def test_round_robin_tail_http_error_is_terminal():
+    # The tail is tried on CONNECTION failures only: d2's HTTP 500 is
+    # an authoritative answer - relayed verbatim, never retried, never
+    # swallowed into a fabricated success. Pre-fix d2 was dropped
+    # before the request even started: d1 alone -> 503.
+    registry = _tail_failover_registry()
+    handler, contacted = _tail_failover_handler(
+        httpx.Response(500, json={"error": {"message": "destination said no"}})
+    )
+    app = _tail_failover_app(registry, handler, round_robin=True)
+    async with _client(app) as client:
+        r = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+    assert r.status_code == 500  # pre-fix: 503 (d1 alone)
+    # the destination's text, verbatim (no rewrite, no retry)
+    assert r.json() == {"error": {"message": "destination said no"}}
+    assert contacted == ["d1.invalid", "d2.invalid"]  # tried once, not retried
+
+
+async def test_round_robin_tail_fails_over_in_stream_mode():
+    # The same failover in stream mode: the demoted tail serves SSE.
+    registry = _tail_failover_registry()
+    handler, contacted = _tail_failover_handler(
+        httpx.Response(
+            200,
+            content=b'data: {"model": "Qwen4-A", "choices": []}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    app = _tail_failover_app(registry, handler, round_robin=True)
+    async with (
+        _client(app) as client,
+        client.stream(
+            "POST", "/v1/chat/completions", json=_chat("qwen4", stream=True)
+        ) as r,
+    ):
+        assert r.status_code == 200  # pre-fix: 503 (d1 alone)
+        async for _chunk in r.aiter_bytes():
+            pass
+    assert contacted == ["d1.invalid", "d2.invalid"]
 
 
 # -- assembly: _selection_policies instance construction --------------------------

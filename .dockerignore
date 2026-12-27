@@ -15,6 +15,7 @@ tests
 config
 config.toml
 *-api-key*.txt
+*-upstream-key*.txt
 *.lock
 dist
 build

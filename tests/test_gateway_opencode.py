@@ -15,7 +15,10 @@ FIRST-CLASS destinations; the old ``--opencode-config`` flag is GONE
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -410,6 +413,82 @@ def test_main_rejects_invalid_provider_url_exit_2(tmp_path, capsys, monkeypatch)
     assert config_path.read_text() == original
 
 
+@pytest.mark.parametrize("second_key", ["", 'api_key_file = "second.key"\n'])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_bake_refuses_conflicting_origin_bindings(
+    tmp_path, capsys, monkeypatch, second_key, reverse
+):
+    from reallms_gateway import __main__ as entry
+
+    calls = _stub_uvicorn(monkeypatch)
+    config_path = write_config(tmp_path)
+    blocks = [
+        (
+            '\n[gateway.destinations.first]\nbase_url = "https://same.invalid"\n'
+            'api_key_file = "first.key"\n'
+        ),
+        '\n[gateway.destinations.second]\nbase_url = "https://same.invalid:443/"\n'
+        + second_key,
+    ]
+    if reverse:
+        blocks.reverse()
+    (tmp_path / "first.key").write_text("FIRST-SECRET\n")
+    (tmp_path / "second.key").write_text("SECOND-SECRET\n")
+    config_path.write_text(config_path.read_text() + "".join(blocks))
+    original = config_path.read_bytes()
+    oc = write_opencode(tmp_path, "oc.jsonc", FILE_A)
+    err = _assert_bake_refusal(
+        entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)]),
+        capsys,
+    )
+    assert "conflicting key-file bindings at origin 'https://same.invalid'" in err
+    assert "FIRST-SECRET" not in err and "SECOND-SECRET" not in err
+    assert config_path.read_bytes() == original
+    assert calls == []
+
+
+@pytest.mark.parametrize("hostname", ["☃.invalid", "démo.invalid"])
+@pytest.mark.parametrize("mode", ["serve", "import"])
+def test_cli_checks_destination_host_with_httpx(
+    tmp_path, capsys, monkeypatch, hostname, mode
+):
+    from reallms_gateway import __main__ as entry
+    from reallms_gateway.config import load_config
+
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: calls.append(app))
+    path = write_config(tmp_path)
+    args = ["--config", str(path)]
+    origin = f"https://{hostname}"
+    if mode == "import":
+        provider = json.dumps(
+            {"providers": {"demo": {"settings": {"baseURL": f"{origin}/MARKER-PATH"}}}}
+        )
+        oc = write_opencode(tmp_path, "oc.json", provider)
+        args.extend(["--merge-opencode-config", str(oc)])
+    else:
+        path.write_text(
+            f'[gateway.destinations.demo]\nbase_url = "{origin}"\n',
+            encoding="utf-8",
+        )
+    original = path.read_bytes()
+
+    rc = entry.main(args)
+
+    if hostname == "démo.invalid":
+        assert rc == 0
+        assert bool(calls) is (mode == "serve")
+        assert load_config(path).destinations["demo"].base_url == origin
+    else:
+        err = _assert_bake_refusal(rc, capsys)
+        assert "invalid base URL" in err
+        assert "demo" in err
+        assert "Invalid IDNA hostname" not in err
+        assert "MARKER-PATH" not in err
+        assert calls == []
+        assert path.read_bytes() == original
+
+
 def test_bake_mode_never_calls_uvicorn(tmp_path, monkeypatch):
     # BAKE-AND-EXIT: a successful bake prints the summary and exits 0
     # WITHOUT starting the server - uvicorn.run is NEVER called.
@@ -574,6 +653,45 @@ def test_bake_write_failure_leaves_original_intact(
     assert config_path.read_text() == original
     assert "Traceback" not in err
     _assert_no_temp_leftovers(tmp_path, ("config.toml", "a.jsonc"))
+    assert calls == []
+
+
+def test_bake_mode_invalid_utf8_key_file_exits_2_leaves_config_intact(
+    tmp_path, capsys, monkeypatch
+):
+    # BAKE mode loads the config too: a client key file with invalid
+    # UTF-8 bytes exits 2 cleanly (the boundary decodes explicitly),
+    # the config file is untouched (the bake never reached the write),
+    # and the file content is never quoted.
+    from reallms_gateway import __main__ as entry
+
+    calls = _stub_uvicorn(monkeypatch)
+    config_path = tmp_path / "config.toml"
+    original = '[gateway]\n\n[gateway.upstream]\napi_key_file = "bad.key"\n'
+    config_path.write_text(original)
+    (tmp_path / "bad.key").write_bytes(b"MARKER-KEYCONTENT\x80\n")
+    oc = write_opencode(
+        tmp_path,
+        "oc.json",
+        json.dumps(
+            {
+                "providers": {
+                    "alpha": {
+                        "settings": {"baseURL": "http://a.invalid:1/v1"},
+                        "models": {},
+                    }
+                }
+            }
+        ),
+    )
+    err = _assert_bake_refusal(
+        entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)]),
+        capsys,
+    )
+    assert config_path.read_text() == original
+    assert "MARKER-KEYCONTENT" not in err
+    assert "Traceback" not in err
+    _assert_no_temp_leftovers(tmp_path, ("config.toml", "bad.key", "oc.json"))
     assert calls == []
 
 
@@ -890,6 +1008,129 @@ def test_bake_gate_catches_concurrent_table_edit(tmp_path, capsys, monkeypatch):
     assert calls == []
 
 
+def test_bake_buffered_pipe_failure_preserves_process_status(tmp_path):
+    config = write_config(tmp_path)
+    oc = write_opencode(tmp_path, "oc.json", FILE_B)
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as output:
+        result = subprocess.run(  # noqa: S603 -- local module and fixture files
+            [
+                sys.executable,
+                "-E",
+                "-m",
+                "reallms_gateway",
+                "--config",
+                str(config),
+                "--merge-opencode-config",
+                str(oc),
+            ],
+            cwd=Path(__file__).resolve().parents[1] / "src",
+            stdout=output,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+    assert "alpha" in config.read_text()
+    assert result.returncode == 0, result.stderr
+    assert b"BrokenPipeError" not in result.stderr
+
+
+def test_bake_closed_output_still_commits(tmp_path, monkeypatch):
+    from reallms_gateway import __main__ as entry
+
+    config = write_config(tmp_path)
+    oc = write_opencode(tmp_path, "oc.json", FILE_B)
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stdout", closed)
+    assert (
+        entry.main(["--config", str(config), "--merge-opencode-config", str(oc)]) == 0
+    )
+    assert "alpha" in config.read_text()
+
+
+def test_bake_broken_output_pipe_after_replace_still_commits(tmp_path, monkeypatch):
+    # The replace is the COMMIT point: a broken output pipe DURING the
+    # summary must not flip the exit code to the configuration-refusal 2
+    # (which would tell the caller the file is unchanged). The bake has
+    # already committed; the reporting failure is handled, not propagated.
+    from reallms_gateway import __main__ as entry
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("[gateway]\n")
+    oc = write_opencode(
+        tmp_path,
+        "oc.json",
+        json.dumps(
+            {
+                "providers": {
+                    "alpha": {
+                        "settings": {"baseURL": "http://a.invalid:1/v1"},
+                        "models": {"m": {}},
+                    }
+                }
+            }
+        ),
+    )
+
+    stderr_lines: list[str] = []
+
+    def broken_stdout_print(*args, file=None, **kwargs):
+        # stdout is a broken pipe; stderr stays usable (the reviewer's
+        # scenario: the summary write fails, the refusal message still
+        # reaches stderr and the CLI exits 2).
+        if file is None or file is sys.stdout:
+            raise BrokenPipeError(32, "simulated broken output pipe")
+        stderr_lines.append(" ".join(str(a) for a in args))
+
+    monkeypatch.setattr("builtins.print", broken_stdout_print)
+    rc = entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)])
+    assert rc == 0, "a post-commit reporting failure must not exit 2"
+    # the appended block is on disk (the bake committed)
+    assert "alpha" in config_path.read_text()
+
+
+def test_bake_nonascii_provider_name_ascii_output_does_not_raise(tmp_path, monkeypatch):
+    # A non-ASCII provider name must not make the post-commit summary
+    # raise on an output stream that cannot encode it (ASCII-only): the
+    # bake still commits, the exit code stays 0, and the report is
+    # re-emitted ASCII-safe instead of escaping as an uncaught error.
+    from reallms_gateway import __main__ as entry
+
+    provider = "ünicode-prov"
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("[gateway]\n")
+    oc = write_opencode(
+        tmp_path,
+        "oc.json",
+        json.dumps(
+            {
+                "providers": {
+                    provider: {
+                        "settings": {"baseURL": "http://u.invalid:1/v1"},
+                        "models": {"m": {}},
+                    }
+                }
+            }
+        ),
+    )
+    reported: list[str] = []
+
+    def ascii_only_print(*args, **kwargs):
+        text = " ".join(str(a) for a in args)
+        text.encode("ascii")  # raises UnicodeEncodeError on non-ASCII
+        reported.append(text)
+
+    monkeypatch.setattr("builtins.print", ascii_only_print)
+    rc = entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)])
+    assert rc == 0, "an output-encoding failure must not raise or exit 2"
+    # the bake committed: the provider block is on disk
+    assert provider in config_path.read_text()
+    # the report still landed, ASCII-safe (the raw name was escaped)
+    assert reported, "the summary must still be emitted after encoding"
+    assert provider not in reported[0]
+
+
 def test_bake_dropped_provider_models_do_not_leak_into_sibling(
     tmp_path, capsys, monkeypatch
 ):
@@ -934,6 +1175,50 @@ def test_bake_dropped_provider_models_do_not_leak_into_sibling(
     assert 'models = ["bar-model"]' in data
     out = capsys.readouterr().out
     # the collision is reported as a DROP, not anchored to the sibling
+    assert "name collision" in out
+    assert "foo ->" not in out
+    assert calls == []
+
+
+@pytest.mark.parametrize("order", [("foo", "bar"), ("bar", "foo")])
+def test_bake_sibling_collision_outcome_is_order_independent(
+    tmp_path, capsys, monkeypatch, order
+):
+    # The gateway declares foo at one origin; imported providers foo and
+    # bar share a DIFFERENT origin. The outcome must be IDENTICAL in
+    # both provider orders: foo is dropped (name collision, gateway
+    # config wins), bar is appended with ONLY its own models, and the
+    # collision is reported. A declared-name conflict is applied BEFORE
+    # any merge into a newly-added sibling, so reordering the providers
+    # cannot change what is baked.
+    from reallms_gateway import __main__ as entry
+
+    calls = _stub_uvicorn(monkeypatch)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[gateway]\n\n[gateway.destinations.foo]\nbase_url = "http://foo.invalid:1"\n'
+    )
+    by_name = {
+        "foo": {
+            "settings": {"baseURL": "http://other.invalid:2/v1"},
+            "models": {"FOO-MODEL": {}},
+        },
+        "bar": {
+            "settings": {"baseURL": "http://other.invalid:2/v1"},
+            "models": {"bar-model": {}},
+        },
+    }
+    ordered = {name: by_name[name] for name in order}
+    oc = write_opencode(tmp_path, "oc.json", json.dumps({"providers": ordered}))
+    assert (
+        entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)])
+        == 0
+    )
+    data = config_path.read_text()
+    # the dropped provider's model never leaks into the sibling's block
+    assert "FOO-MODEL" not in data
+    assert 'models = ["bar-model"]' in data
+    out = capsys.readouterr().out
     assert "name collision" in out
     assert "foo ->" not in out
     assert calls == []
@@ -1257,6 +1542,54 @@ def test_bake_refusal_redacts_credentials(tmp_path, capsys, monkeypatch):
     assert calls == []
 
 
+def _assert_bake_refuses_malformed_models(
+    tmp_path, capsys, monkeypatch, models_spec: str
+):
+    """A provider model spec that is malformed JSONC: the bake exits 2
+    with the config file byte-identical and no temp leftovers."""
+    from reallms_gateway import __main__ as entry
+
+    calls = _stub_uvicorn(monkeypatch)
+    config_path = write_config(tmp_path)
+    before = config_path.read_bytes()
+    oc = write_opencode(
+        tmp_path,
+        "oc.json",
+        '{"providers": {"foo": {"settings": {"baseURL": "http://foo.invalid:1/v1"},'
+        ' "models": ' + models_spec + "}}}",
+    )
+    _assert_bake_refusal(
+        entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)]),
+        capsys,
+    )
+    assert config_path.read_bytes() == before
+    _assert_no_temp_leftovers(tmp_path, ("config.toml", "oc.json"))
+    assert calls == []
+
+
+def test_bake_refuses_comma_only_object_model_spec(tmp_path, capsys, monkeypatch):
+    # A malformed JSONC construct (an object containing only a comma)
+    # as a provider's model specification is refused: exit 2, the
+    # configuration file keeps its EXACT original bytes, and no
+    # appended block is written (the parser must not silently repair
+    # the malformed object into an empty one).
+    _assert_bake_refuses_malformed_models(tmp_path, capsys, monkeypatch, '{"m": {,}}')
+
+
+def test_bake_refuses_block_comment_between_digits(tmp_path, capsys, monkeypatch):
+    # A block comment between two digits is refused. The digits sit in
+    # a context hint: joined into one number (12) the input would be a
+    # valid-but-wrong hint and bake silently succeeded. The comment
+    # becomes whitespace instead, the digits stay separate tokens, and
+    # the malformed input exits 2 with the file untouched.
+    _assert_bake_refuses_malformed_models(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        '{"m": {"limit": {"context": 1/*x*/2}}}',
+    )
+
+
 def test_merge_url_with_path_normalizes_to_origin_with_warning():
     # A path-carrying provider baseURL normalizes to the ORIGIN
     # (consistent with declared destinations) + a WARNING.
@@ -1272,6 +1605,26 @@ def test_merge_url_with_path_normalizes_to_origin_with_warning():
     assert result.destinations[0].base_url == "http://p.invalid:1"
     assert len(result.warnings) == 1
     assert "p.invalid:1" in result.warnings[0]
+
+
+def test_merge_path_warning_omits_the_raw_path():
+    # A nonstandard provider path must NOT appear verbatim in the
+    # import warning. The warning names the field and the reason and
+    # carries only the safe normalized origin (a query/fragment/path
+    # marker in the URL is dropped by origin normalization, so the
+    # warning must not echo it).
+    from reallms_gateway.gateway.opencode import merge_providers
+
+    result = merge_providers(
+        [],
+        {
+            "p": {"base_url": "http://p.invalid:1/MARKER-PATH-SEGMENT", "models": {}},
+        },
+    )
+    assert len(result.warnings) == 1
+    assert "MARKER-PATH-SEGMENT" not in result.warnings[0]
+    # the safe normalized origin is still reported
+    assert "http://p.invalid:1" in result.warnings[0]
 
 
 def test_merge_same_origin_providers_become_one_destination():

@@ -209,6 +209,108 @@ def test_serve_mode_config_error_exits_2_cleanly(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_serve_mode_invalid_utf8_key_file_exits_2_cleanly(tmp_path, capsys):
+    # A client key file with invalid UTF-8 bytes in SERVE mode: the
+    # boundary decodes explicitly, so the refusal is the clean
+    # "configuration error:" + exit 2 - never a UnicodeDecodeError
+    # traceback - and the file content is never quoted.
+    from reallms_gateway import __main__ as entry
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[gateway]\n\n[gateway.upstream]\napi_key_file = "bad.key"\n')
+    (tmp_path / "bad.key").write_bytes(b"MARKER-KEYCONTENT\x80\n")
+    assert entry.main(["--config", str(cfg)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("configuration error:")
+    assert "MARKER-KEYCONTENT" not in err
+    assert "Traceback" not in err
+
+
+def test_serve_startup_stderr_omits_url_query_marker(tmp_path, capsys):
+    # A declared destination whose base_url carries a query marker is
+    # refused (exit 2) and the startup stderr must NOT echo the marker.
+    from reallms_gateway import __main__ as entry
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[gateway]\n\n[gateway.destinations.d1]\n"
+        'base_url = "http://d1.invalid:1/?tok=MARKER-STARTUP"\n'
+    )
+    rc = entry.main(["--config", str(cfg)])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "MARKER-STARTUP" not in err
+
+
+# -- destination credential: read at call time, mid-run replacement ----------
+
+
+def _keyed_dest_fixture(tmp_path):
+    """(app, key_file, seen): one seeded destination d1 serving qwen4
+    with a key file, and an app whose transport records the
+    authorization header each outbound call carries."""
+    from reallms_gateway import __main__ as entry
+    from reallms_gateway.gateway.state import AppState
+
+    text = (
+        MINIMAL
+        + """
+[gateway.model_groups]
+qwen4 = "qwen4*"
+
+[gateway.destinations.d1]
+base_url = "http://d1.invalid:1"
+models = ["Qwen4-X"]
+api_key_file = "dest.key"
+"""
+    )
+    config_path = write_base_config(tmp_path, text)
+    key_file = tmp_path / "dest.key"
+    key_file.write_text("key-one\n")
+    snapshot, _config = entry._assemble(config_path)
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"model": "m", "choices": []})
+
+    app = create_gateway_app(
+        state=AppState(current=snapshot),
+        transport=httpx.MockTransport(handler),
+    )
+    return app, key_file, seen
+
+
+async def test_destination_key_reread_per_request_mid_run_swap(tmp_path):
+    # The destination credential is read at CALL time, not frozen at
+    # config load: a mid-run key replacement is picked up by the next
+    # request. The load-time boundary validation must not cache the
+    # key into the config.
+    app, key_file, seen = _keyed_dest_fixture(tmp_path)
+    async with _client(app) as client:
+        r = await client.post("/v1/chat/completions", json=_chat())
+        assert r.status_code == 200
+        key_file.write_text("key-two\n")
+        r = await client.post("/v1/chat/completions", json=_chat())
+        assert r.status_code == 200
+    assert seen == ["Bearer key-one", "Bearer key-two"]
+
+
+async def test_blank_destination_key_file_mid_run_swap_fails_closed(tmp_path):
+    # A blank key file at request time fails CLOSED (503, generic
+    # message - no file path in the client body): the request-time
+    # semantics the boundary's load-time validation must NOT change
+    # (a blank file is not a load-time error).
+    app, key_file, _seen = _keyed_dest_fixture(tmp_path)
+    async with _client(app) as client:
+        r = await client.post("/v1/chat/completions", json=_chat())
+        assert r.status_code == 200
+        key_file.write_text("\n\n")
+        r = await client.post("/v1/chat/completions", json=_chat())
+        assert r.status_code == 503
+        assert "dest.key" not in r.text
+
+
 # -- startup disclosure hook (once, all elements, sanitized) -----------------------
 
 
@@ -1226,12 +1328,78 @@ async def test_serve_applies_log_level_to_root_and_uvicorn(monkeypatch, tmp_path
     config_path = write_base_config(tmp_path, text)
     try:
         assert entry.main(["--config", str(config_path)]) == 0
-        # uvicorn.run received the knob (normalized uppercase) ...
-        assert recorded["log_level"] == "DEBUG"
-        # ... and the root logger follows it
+        # uvicorn.run receives the knob LOWERCASED (uvicorn's level
+        # table is lowercase-only at the declared minimum version) ...
+        assert recorded["log_level"] == "debug"
+        # ... and the root logger follows it (the internal convention
+        # stays uppercase for the logging module)
         assert root.level == logging.DEBUG
     finally:
         root.setLevel(previous)
+
+
+@pytest.mark.parametrize("knob", ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"))
+def test_uvicorn_config_accepts_gateway_log_level(knob):
+    # The REAL uvicorn boundary: the gateway's serve arguments build a
+    # uvicorn.Config and configure logging without error, and the
+    # uvicorn loggers land at the level the knob names (the boundary
+    # passes the knob lowercased).
+    import uvicorn
+
+    expected = {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+        "CRITICAL": logging.CRITICAL,
+    }[knob]
+
+    def app(scope, receive, send):
+        pass
+
+    saved, saved_root = _saved_log_surface()
+    try:
+        config = uvicorn.Config(
+            app, host="127.0.0.1", port=8083, log_level=knob.lower()
+        )
+        config.configure_logging()
+        assert logging.getLogger("uvicorn.error").level == expected
+    finally:
+        _restore_log_surface(saved, saved_root)
+
+
+def test_uvicorn_min_version_accepts_gateway_log_level():
+    # The declared MINIMUM uvicorn looks the log level up in a
+    # lowercase-only table (an uppercase level raises KeyError there).
+    # Run the same boundary arguments under a scratch interpreter
+    # pinned to the minimum: point UVICORN_MIN_PYTHON at that
+    # interpreter's python to run this leg.
+    import os
+    import subprocess
+
+    python = os.environ.get("UVICORN_MIN_PYTHON")
+    if not python or not os.path.exists(python):
+        pytest.skip("UVICORN_MIN_PYTHON not set (scratch uvicorn minimum venv)")
+    script = (
+        "import logging, uvicorn\n"
+        "def app(scope, receive, send): pass\n"
+        "expected = {'DEBUG': logging.DEBUG, 'INFO': logging.INFO,"
+        " 'WARNING': logging.WARNING, 'ERROR': logging.ERROR,"
+        " 'CRITICAL': logging.CRITICAL}\n"
+        "for knob, level in expected.items():\n"
+        "    config = uvicorn.Config(app, host='127.0.0.1', port=8083,"
+        " log_level=knob.lower())\n"
+        "    config.configure_logging()\n"
+        "    assert logging.getLogger('uvicorn.error').level == level, knob\n"
+        "print('OK', uvicorn.__version__)\n"
+    )
+    # The interpreter path comes from the test environment
+    # (UVICORN_MIN_PYTHON); the script is a fixed literal.
+    result = subprocess.run(  # noqa: S603
+        [python, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("OK")
 
 
 # The full knob surface: root plus every named logger the knob moves.
@@ -1456,6 +1624,92 @@ def test_sink_candidate_view_lists_passthrough_ids(caplog):
     assert len(views) == 1
     assert "  qwen4:" in views[0]
     assert "  other-model:" in views[0]
+
+
+def test_candidate_view_maps_once_per_model_in_routing_order(monkeypatch):
+    from reallms_gateway import __main__ as entry
+    from reallms_gateway.gateway import mapping, registry
+
+    models = ("a-1", "a-2", *(f"other-{i}" for i in range(30)))
+    reg = DestinationRegistry(
+        [
+            Destination("plain", "http://plain.invalid", models=models),
+            Destination("dead", "http://dead.invalid", priority=0, models=("a-1",)),
+            Destination("first", "http://first.invalid", priority=1, models=("a-2",)),
+            Destination("tie", "http://tie.invalid", priority=1, models=("a-1",)),
+        ]
+    )
+    reg.set_health("http://dead.invalid", CandidateHealth(HEALTH_DEAD))
+    original = mapping.map_model
+    visits = []
+
+    def count(model, groups):
+        visits.append(model)
+        return original(model, groups)
+
+    monkeypatch.setattr(mapping, "map_model", count)
+    monkeypatch.setattr(registry, "map_model", count)
+    view = entry._candidates_by_model(reg, {"shared": "a-*"}, live_health=True)
+    assert list(view) == ["shared", *models[2:]]
+    assert [row.source for row in view["shared"]] == ["first", "tie", "plain", "dead"]
+    assert view["shared"][-1].health == HEALTH_DEAD
+    assert len(visits) == len(models) + 3
+
+
+async def test_reload_skips_disabled_candidate_log(tmp_path, monkeypatch):
+    from reallms_gateway import __main__ as entry
+    from reallms_gateway.gateway.state import AppState
+
+    config = write_base_config(tmp_path, MINIMAL + 'log_level = "WARNING"\n')
+    state = AppState(entry._assemble(config)[0])
+    builds = []
+    original = entry._candidates_by_model
+
+    def track(*args, **kwargs):
+        builds.append(kwargs.get("live_health", False))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(entry, "_candidates_by_model", track)
+    saved = _saved_log_surface()
+    try:
+        assert await entry._reload_gateway(state, config)
+    finally:
+        _restore_log_surface(*saved)
+    assert builds == [False]  # the unconditional policy disclosure only
+
+
+def test_sink_candidate_view_build_gated_on_log_level(monkeypatch, caplog):
+    # The refreshed candidate view scans the catalog. When the
+    # effective log level sits ABOVE INFO (the level the availability
+    # lines and the view log at), nothing would be logged, so the sink
+    # must NOT build the view at all. Pinned STRUCTURALLY by the
+    # build-call count, not by wall-clock.
+    from reallms_gateway import __main__ as entry
+
+    registry = _d1_registry({"Qwen4-A": {}})
+    sink = _availability_sink(registry, {"qwen4": "qwen4*"})
+    built = []
+    real = entry._candidates_by_model
+
+    def spy(*args, **kwargs):
+        built.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(entry, "_candidates_by_model", spy)
+    event = AvailabilityEvent(
+        target="d1", kind="state_transition", old_state="unknown", new_state="alive"
+    )
+    # INFO (the lines' level): the view IS built - the gate is not
+    # blanket-off
+    caplog.set_level(logging.INFO)
+    sink(event)
+    assert len(built) == 1, "the view must be built when INFO is enabled"
+    # a level ABOVE INFO: no line would be logged, so the view must NOT
+    # be built (no scan/copy of the catalog)
+    built.clear()
+    caplog.set_level(logging.WARNING)
+    sink(event)
+    assert built == [], "no candidate-view build at a level above INFO"
 
 
 def test_candidate_view_rejection_never_echoes_the_value():

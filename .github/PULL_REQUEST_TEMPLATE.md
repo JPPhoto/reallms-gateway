@@ -10,11 +10,11 @@
 
 [Why is this change needed? Describe the use case.]
 
-Resolves an open issue? Add a closing-keyword line so GitHub auto-closes it
+<!-- Resolves an open issue? Add a closing-keyword line so GitHub auto-closes it
 when this PR is merged into `main` (auto-close only fires against the default
 branch). Write the keyword and the issue number as plain text on their own
 line, e.g. Closes #123 (replace 123 with your issue number). Recognized
-keywords: Closes, Fixes, Resolves (and Closed, Fixed, Resolved).
+keywords: Closes, Fixes, Resolves (and Closed, Fixed, Resolved). -->
 
 ## Tests
 

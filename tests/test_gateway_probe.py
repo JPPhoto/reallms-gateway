@@ -19,6 +19,10 @@ timing except the one test of the timeout guarantee itself):
   model-set change events.
 - capability_metadata: representative context window + thinking
   support, deterministic, pure.
+- probe/request reconciliation: a probe failure never rolls back a
+  newer chat promotion (including a clock tie) and a failed discovery
+  probe never locks out a chat-only destination (provenance rule),
+  pinned in both degradation modes.
 
 Fakes only - never a real backend.
 """
@@ -26,10 +30,12 @@ Fakes only - never a real backend.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import httpx
 import pytest
+from test_gateway_wiring import _chat, _client, _listed, _ok
 
 from reallms_gateway.gateway.disclosure import AvailabilityEvent
 from reallms_gateway.gateway.probe import (
@@ -48,6 +54,7 @@ from reallms_gateway.gateway.registry import (
     RegistryError,
     is_demoted,
 )
+from reallms_gateway.gateway.upstream import create_gateway_app
 
 # -- fakes / helpers ----------------------------------------------------------
 
@@ -402,6 +409,51 @@ async def test_failure_after_alive_emits_dead_once_then_silence():
     await sched.probe_round()  # still failing: dead stays dead, silent
     assert len(events) == 2
     assert reg.health("http://d.invalid:1").state == HEALTH_DEAD
+
+
+# -- discovery id validation: one malformed id never replaces the catalog -----
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "", 42, None])
+async def test_malformed_discovery_id_refuses_whole_response(bad):
+    # A discovery response carrying one malformed id (lone surrogate,
+    # empty string, non-string) is refused WHOLE: the valid seed
+    # survives, nothing merges partially, the attempt records through
+    # the failure path, and a healthy sibling still probes. Every
+    # stored id stays UTF-8 encodable, so the presented listing
+    # serializes.
+    reg = DestinationRegistry()
+    _declare(reg, "d1", "http://d1.invalid:1", models={"seeded": {}})
+    _declare(reg, "d2", "http://d2.invalid:1")
+    reg.set_health(
+        "http://d1.invalid:1", CandidateHealth(state=HEALTH_ALIVE, last_seen=0.0)
+    )
+    catalogs = {
+        "http://d1.invalid:1": ["m-good", bad],
+        "http://d2.invalid:1": ["d2-probed"],
+    }
+
+    async def fetch(candidate):
+        return list(catalogs[candidate.base_url])
+
+    events, sink = _event_sink()
+    await _scheduler(reg, fetch, sink=sink).probe_round()
+
+    # whole response refused: the seed survives, no partial merge
+    d1 = next(c for c in reg.candidates() if c.source == "d1")
+    assert d1.models == {"seeded": {}}
+    assert reg.health("http://d1.invalid:1").state == HEALTH_DEAD
+    # the healthy sibling is unaffected
+    d2 = next(c for c in reg.candidates() if c.source == "d2")
+    assert d2.models == {"d2-probed": {}}
+    assert reg.health("http://d2.invalid:1").state == HEALTH_ALIVE
+    # the malformed-response error family surfaced via the failure path
+    assert any(
+        e.target == "d1" and e.reason == "probe failed: AdapterError" for e in events
+    )
+    # the listing stays readable: every stored id serializes
+    listing = {"data": [m for c in reg.candidates() for m in c.models]}
+    json.dumps(listing, ensure_ascii=False)
 
 
 async def test_flap_events_refresh_view_no_stale_capability():
@@ -1043,16 +1095,23 @@ def test_promote_served_dead_to_alive_preserving_hints():
     ]
 
 
-def test_promote_served_already_alive_is_no_registry_write():
-    # hot path: an already-alive candidate gets NO registry write.
+def test_promote_served_already_alive_records_repeated_chat_evidence():
+    # repeated successful chats count as liveness evidence: the
+    # already-alive record is refreshed (last_seen = now, chat-proven
+    # marker set) so a promotion landing during a probe's await is
+    # visible to the failure reconcile; state, attempt history and
+    # capability hints persist.
     reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
     reg.set_health(
         "http://d.invalid:1",
         CandidateHealth(state=HEALTH_ALIVE, last_seen=1.0, last_attempt=1.0),
     )
-    before = reg.health("http://d.invalid:1")
     promote_served(reg, reg.candidates()[0], clock=lambda: 999.0)
-    assert reg.health("http://d.invalid:1") is before  # untouched record
+    health = reg.health("http://d.invalid:1")
+    assert health.state == HEALTH_ALIVE
+    assert health.last_seen == 999.0
+    assert health.last_attempt == 1.0  # attempt history preserved
+    assert health.chat_proven is True  # the chat evidence is recorded
 
 
 def test_promote_served_unknown_to_alive():
@@ -1064,3 +1123,163 @@ def test_promote_served_unknown_to_alive():
     assert health.state == HEALTH_ALIVE
     assert health.last_seen == 7.0
     assert health.last_attempt is None  # no probe ever attempted
+
+
+# -- probe / request reconciliation (delayed probe vs newer chat evidence) -----
+
+
+async def test_probe_failure_reconciles_promotion_during_await():
+    # A probe started BEFORE a chat promotion must not roll the
+    # promotion back. Scenario: a destination last successfully seen
+    # at t=1 (discovery evidence), a probe started at t=10, a
+    # successful chat promoting it at t=11, then the older probe
+    # released with a failure: pre-fix the failure used the record
+    # saved BEFORE the await - dead restored, last_seen rolled back to
+    # 1. Post-fix the failure reconciles against the CURRENT registry
+    # record: newer positive evidence preserved, the attempt recorded
+    # WITHOUT rolling the timestamp back, no spurious event.
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
+    reg.update_models("http://d.invalid:1", {"m": {}})
+    # discovered once at t=1, down since: the discovery evidence stays
+    # on the record (a failed probe IS outage evidence for it)
+    reg.set_health(
+        "http://d.invalid:1",
+        CandidateHealth(
+            state=HEALTH_DEAD,
+            last_seen=1.0,
+            last_attempt=1.0,
+            discovery_ok=True,
+        ),
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_fetch(candidate):
+        started.set()
+        await release.wait()
+        raise httpx.ConnectError("connection refused")
+
+    events, sink = _event_sink()
+    sched = _scheduler(reg, gated_fetch, clock=lambda: 10.0, sink=sink)
+    task = asyncio.create_task(sched.probe_round())
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    # a successful chat promotes the candidate DURING the probe's await
+    promote_served(reg, reg.candidates()[0], clock=lambda: 11.0)
+    release.set()
+    await asyncio.wait_for(task, timeout=1.0)
+    health = reg.health("http://d.invalid:1")
+    assert health.state == HEALTH_ALIVE  # promotion preserved (pre-fix: DEAD)
+    assert health.last_seen == 11.0  # NOT rolled back to 1 (pre-fix: 1.0)
+    assert health.last_attempt == 10.0  # the probe attempt is recorded
+    assert events == []  # no spurious transition event
+
+
+@pytest.mark.parametrize("repeat_during_probe", [False, True])
+async def test_same_tick_chat_and_probe_follow_completion_order(repeat_during_probe):
+    url = "http://d.invalid"
+    reg = DestinationRegistry([Destination("d", url)])
+    reg.set_health(url, CandidateHealth(HEALTH_ALIVE, discovery_ok=True))
+
+    def clock():
+        return 10.0
+
+    promote_served(reg, reg.candidates()[0], clock=clock)
+
+    async def fail(candidate):
+        if repeat_during_probe:
+            # A second success can leave every health field equal.
+            promote_served(reg, candidate, clock=clock)
+        raise TimeoutError
+
+    await _scheduler(reg, fail, clock=clock).probe_round()
+    health = reg.health(url)
+    assert health.state == (HEALTH_ALIVE if repeat_during_probe else HEALTH_DEAD)
+    assert health.last_attempt == health.last_seen == 10.0
+
+
+async def test_discovery_success_keeps_concurrent_chat_evidence():
+    reg = DestinationRegistry([Destination("d", "http://d.invalid")])
+
+    async def fetch(candidate):
+        promote_served(reg, candidate)
+        return ["m"]
+
+    await _scheduler(reg, fetch).probe_round()
+    health = reg.health("http://d.invalid")
+    assert health.chat_proven and health.discovery_ok
+
+
+async def test_chat_only_destination_not_marked_dead_by_failed_probe():
+    # A destination that NEVER answered discovery (chat-only) keeps its
+    # standing: a failed discovery probe is not evidence of outage for
+    # it, even after a chat promotion. Order exercised: fail, chat,
+    # fail - with the SECOND failure AFTER the promotion (the probe
+    # attempt is newer than the chat evidence, so the intervening
+    # promotion check does not fire: the provenance rule alone must hold the
+    # line). Pre-fix the second failed probe marked it dead.
+    now = [10.0]
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
+    reg.update_models("http://d.invalid:1", {"m": {}})  # seeded; discovery silent
+    fetch = _FakeFetch()
+    fetch.mode = "fail"
+    events, sink = _event_sink()
+    sched = _scheduler(reg, fetch, clock=lambda: now[0], sink=sink)
+    await sched.probe_round()  # first discovery failure at t=10: never discovered
+    assert reg.health("http://d.invalid:1").state == HEALTH_UNKNOWN
+    # a successful chat promotes the candidate (t=11)
+    promote_served(reg, reg.candidates()[0], clock=lambda: 11.0)
+    assert reg.health("http://d.invalid:1").state == HEALTH_ALIVE
+    # the next discovery failure (t=12, AFTER the promotion) must NOT
+    # mark it dead: chat success is not discovery evidence, so a
+    # failed ping proves no outage for a chat-only destination
+    now[0] = 12.0
+    await sched.probe_round()
+    health = reg.health("http://d.invalid:1")
+    assert health.state != HEALTH_DEAD  # pre-fix: DEAD (lockout)
+    assert health.last_seen == 11.0  # the promotion evidence preserved
+    assert health.last_attempt == 12.0  # the attempt still records
+    assert not is_demoted(reg, "http://d.invalid:1")
+    assert events == []  # a kept standing emits no transition event
+
+
+@pytest.mark.parametrize("policy", ["hide", "error"])
+async def test_chat_only_destination_survives_repeated_probe_failures(policy):
+    # BOTH degradation modes: a chat-only destination that served a
+    # request is not locked out by failed discovery probes. Sequence
+    # fail -> chat -> fail -> next-chat: the next chat returns 200 (NOT
+    # 503 under error), and under hide the model stays in the presented
+    # view. Pre-fix the second failed probe marked it dead, so error
+    # 503s the next chat and hide omits the model.
+    reg = DestinationRegistry([Destination(id="d", base_url="http://d.invalid:1")])
+    reg.update_models("http://d.invalid:1", {"Qwen4-A": {}})
+    fetch = _FakeFetch()  # discovery never answers
+    fetch.mode = "fail"
+    sched = ProbeScheduler(
+        reg,
+        fetch,
+        probe_timeout_seconds=1.0,
+        heartbeat_interval_seconds=30.0,
+        stale_after_seconds=60.0,
+        clock=lambda: 10.0,
+    )
+    # no probe_scheduler on the app: top_up is a no-op, probes driven manually
+    app = create_gateway_app(
+        reg,
+        {"qwen4": "qwen4*"},
+        transport=httpx.MockTransport(_ok),
+        degradation_policy=policy,
+    )
+    async with _client(app) as client:
+        await sched.probe_round()  # discovery fail #1 -> unknown
+        r1 = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+        assert r1.status_code == 200  # chat works and promotes the candidate
+        await sched.probe_round()  # discovery fail #2 -> must NOT mark dead
+        if policy == "hide":
+            # the hide-side symptom lives HERE, between the failed
+            # probe and the next chat: pre-fix the presented view
+            # omits the model (all candidates probed-down under hide).
+            # Checking after the next chat would miss it - that chat
+            # re-promotes the candidate and heals the record.
+            assert "qwen4" in await _listed(client)
+        r2 = await client.post("/v1/chat/completions", json=_chat("qwen4"))
+        assert r2.status_code == 200  # pre-fix under error: 503 (lockout)

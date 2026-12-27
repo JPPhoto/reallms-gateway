@@ -23,7 +23,7 @@ import pytest
 import uvicorn
 from asgi_body import read_asgi_body
 from httpx import ASGITransport
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from test_gateway_mapping import MINIMAL
 from test_gateway_mapping import write_config as write_base_config
 
@@ -39,6 +39,7 @@ from reallms_gateway.gateway.registry import (
 from reallms_gateway.gateway.upstream import (
     _host_allowed,
     _is_loopback_host,
+    _presented_view,
     create_gateway_app,
 )
 
@@ -122,6 +123,17 @@ def chat(model: str = "qwen4", **extra) -> dict:
     payload = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
     payload.update(extra)
     return payload
+
+
+def _assert_fail_closed_503(response, *absent):
+    """The fail-closed credential-error shape: a 503 server_error whose
+    body leaks NONE of the absent strings (file paths, key content)."""
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["code"] == 503
+    assert body["error"]["type"] == "server_error"
+    for token in absent:
+        assert token not in response.text
 
 
 # -- config: gateway runtime knobs + credential surface ------------------------
@@ -305,6 +317,66 @@ async def test_models_listed_in_candidate_order_not_ingestion_order():
     assert ids == ["qwen4", "merge-only"]
     listed = {m["id"]: m for m in r.json()["data"]}
     assert listed["qwen4"]["context_window"] == 8192
+
+
+def _view_one_pass_counts(registry, groups, monkeypatch):
+    """Build the presented view, counting the two structural cost
+    signals: ``select_candidates`` invocations (the per-name
+    scan/copy helper that rebuilds a request snapshot per name) and
+    the view's OWN ``map_model`` invocations (per-model mapping work;
+    hints bucketed during the same pass are mapped exactly once).
+    Returns ``(view, select_calls, map_calls)``."""
+    import reallms_gateway.gateway.upstream as upstream_mod
+
+    select_calls = []
+    real_select = registry.select_candidates
+    monkeypatch.setattr(
+        registry,
+        "select_candidates",
+        lambda *a, **k: (select_calls.append(a), real_select(*a, **k))[1],
+    )
+    map_calls = []
+    real_map = upstream_mod.map_model
+    monkeypatch.setattr(
+        upstream_mod,
+        "map_model",
+        lambda *a, **k: (map_calls.append(a), real_map(*a, **k))[1],
+    )
+    view = _presented_view(registry, groups)
+    return view, len(select_calls), len(map_calls)
+
+
+def _passthrough_registry(name_count: int) -> DestinationRegistry:
+    """One destination advertising ``name_count`` distinct model IDs;
+    with no groups each ID is its own presented (passthrough) name."""
+    registry = DestinationRegistry(
+        [Destination(id="d1", base_url="http://d1.invalid:1")]
+    )
+    registry.update_models(
+        "http://d1.invalid:1", {f"model-{i}": {} for i in range(name_count)}
+    )
+    return registry
+
+
+def test_view_grouping_is_one_pass_regardless_of_name_count(monkeypatch):
+    # The presented view must group models in ONE enumeration pass:
+    # no per-name scan/copy of candidate model sets, no per-name hint
+    # re-scan. Structural pin (no wall-clock timing), two signals as
+    # the presented-name count grows:
+    #   - the per-name selection helper is NEVER invoked (0 calls);
+    #   - the view's own per-model mapping runs EXACTLY once per model
+    #     (hints are bucketed during the same pass).
+    _, sel_small, map_small = _view_one_pass_counts(
+        _passthrough_registry(5), {}, monkeypatch
+    )
+    large_view, sel_large, map_large = _view_one_pass_counts(
+        _passthrough_registry(200), {}, monkeypatch
+    )
+    assert sel_small == 0 and sel_large == 0  # no per-name snapshot rebuild
+    assert map_small == 5  # each model mapped exactly once ...
+    assert map_large == 200  # ... regardless of the name count
+    assert len(large_view) == 200  # the view stays complete
+    assert [m["id"] for m in large_view] == [f"model-{i}" for i in range(200)]
 
 
 async def test_models_gated_by_global_key_only():
@@ -672,6 +744,390 @@ async def test_mid_stream_502_variant_frame_payload():
     }
 
 
+# -- SSE event-boundary discipline ---------------------------------------------
+# A mid-stream failure must leave its error frame at an EVENT boundary:
+# a parser dispatches an event on a blank line, so a pending data line
+# whose separator never arrived would otherwise JOIN the error payload
+# into one undecodable event and the terminal error is lost.
+
+
+def parse_sse_events(raw: bytes) -> list[bytes]:
+    """The event interpretation the assertions use (SSE dispatch rules):
+    lines end at LF (a preceding CR belongs to the line terminator), a
+    blank line dispatches the pending event, consecutive data fields
+    join with LF. Returns each event's joined data payload."""
+    events: list[bytes] = []
+    fields: list[bytes] = []
+    for line in raw.split(b"\n"):
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        if not line:
+            if fields:
+                events.append(b"\n".join(fields))
+                fields = []
+            continue
+        assert line.startswith(b"data:")
+        payload = line[5:]
+        if payload.startswith(b" "):
+            payload = payload[1:]
+        fields.append(payload)
+    return events
+
+
+CHAT_LINE = (
+    b'data: {"model": "Qwen4-35B-A3B", "choices": [{"delta": {"content": "hi"}}]}'
+)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([CHAT_LINE + b"\n"], id="after-single-LF"),
+        pytest.param([CHAT_LINE + b"\r\n"], id="after-CRLF"),
+        pytest.param([CHAT_LINE + b"\r\n", b"\r"], id="between-separator-CR-bytes"),
+        pytest.param([b'data: {"model": "Qwen4-35B-A3B", "cho'], id="incomplete-line"),
+    ],
+)
+async def test_mid_stream_failure_keeps_error_at_event_boundary(chunks):
+    attempts = []
+
+    def failing(request):
+        attempts.append(request)
+        return httpx.Response(
+            200,
+            stream=_FailingStream(
+                chunks, httpx.ReadTimeout("read timed out", request=request)
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    app = app_for(handler=failing)
+    raw = await post_stream_raw(app, chat(stream=True))
+    # Parse EVENTS, not lines: the error must decode on its own. A
+    # pending chat event (separator never arrived) must be dispatched
+    # first, never merged with the error payload.
+    decoded = [json.loads(payload) for payload in parse_sse_events(raw)]
+    errors = [item for item in decoded if isinstance(item, dict) and "error" in item]
+    assert len(errors) == 1
+    assert errors[0]["error"]["code"] == 504
+    assert errors[0]["error"]["type"] == "server_error"
+    assert b"[DONE]" not in raw  # no fabricated completion
+    assert len(attempts) == 1  # no retry
+
+
+class _DisconnectStream(httpx.AsyncByteStream):
+    def __init__(self):
+        self.started = False
+        self.waiting_for_chunk = asyncio.Event()
+        self.disconnect_at_eof = None
+        self.close_count = 0
+        self.close_error = None
+
+    async def __aiter__(self):
+        self.started = True
+        yield CHAT_LINE + b"\n\n"
+        if self.disconnect_at_eof is not None:
+            return
+        self.waiting_for_chunk.set()
+        await asyncio.Future()
+
+    async def aclose(self):
+        if self.disconnect_at_eof is not None:
+            self.disconnect_at_eof.set()
+        await asyncio.sleep(0)
+        self.close_count += 1
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@pytest.fixture
+def disconnected_app(monkeypatch):
+    stream = _DisconnectStream()
+    closed_clients = []
+    attempts = []
+
+    class _SpyClient(httpx.AsyncClient):
+        async def aclose(self):
+            await asyncio.sleep(0)
+            await super().aclose()
+            closed_clients.append(self)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _SpyClient)
+
+    def streaming(request):
+        attempts.append(request)
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    yield app_for(handler=streaming), stream, closed_clients
+    assert len(attempts) == 1
+
+
+async def _call_streaming_app(app, send, disconnect, *, spec_version):
+    body = json.dumps(chat(stream=True)).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "scheme": "http",
+        "query_string": b"",
+        "server": ("gw", 80),
+        "client": ("127.0.0.1", 123),
+        "headers": [(b"host", b"gw"), (b"content-type", b"application/json")],
+    }
+
+    async def receive():
+        nonlocal body
+        if body:
+            message = {"type": "http.request", "body": body, "more_body": False}
+            body = b""
+            return message
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    await asyncio.wait_for(app(scope, receive, send), timeout=3)
+
+
+@pytest.mark.parametrize("body_started", [False, True], ids=["response-start", "body"])
+async def test_disconnect_releases_destination(disconnected_app, body_started):
+    app, stream, clients = disconnected_app
+    disconnect = stream.waiting_for_chunk if body_started else asyncio.Event()
+    sent = []
+
+    async def send(message):
+        sent.append(message["type"])
+        if not body_started:
+            disconnect.set()
+            await asyncio.Future()
+
+    await _call_streaming_app(app, send, disconnect, spec_version="2.3")
+    assert sent[0] == "http.response.start"
+    assert ("http.response.body" in sent) is body_started
+    assert stream.started is body_started
+    assert stream.close_count == 1
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+async def test_disconnect_during_httpx_eof_close(disconnected_app):
+    app, stream, clients = disconnected_app
+    stream.disconnect_at_eof = asyncio.Event()
+
+    async def send(message):
+        pass
+
+    await _call_streaming_app(app, send, stream.disconnect_at_eof, spec_version="2.3")
+    assert stream.close_count == 1
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+async def test_send_failure_survives_destination_close_error(disconnected_app):
+    app, stream, clients = disconnected_app
+    stream.close_error = httpx.CloseError("destination close failed")
+    disconnected = OSError("client disconnected")
+
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        raise disconnected
+
+    with pytest.raises((ClientDisconnect, OSError, ExceptionGroup)) as raised:
+        await _call_streaming_app(app, send, asyncio.Event(), spec_version="2.4")
+    if isinstance(raised.value, ClientDisconnect):
+        assert raised.value.__context__ is disconnected
+    elif isinstance(raised.value, ExceptionGroup):
+        # Older Starlette uses a task group for ASGI 2.4 too.
+        assert raised.value.exceptions == (disconnected,)
+    else:
+        assert raised.value is disconnected
+    assert not stream.started
+    assert stream.close_count == 1
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+# -- serialization discipline (request + response) -----------------------------
+# The request body is re-serialized for the destination (httpx json=
+# uses allow_nan=False, ensure_ascii=False): non-finite numbers,
+# overflowing exponents, and lone surrogates parse fine but FAIL to
+# encode. That failure is a CLIENT input error (sanitized 400), never
+# a raw 500 and never a failover trigger. A response carrying an
+# unencodable field must not crash the rewrite either.
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"model": "qwen4", "x": NaN}', id="nan"),
+        pytest.param(b'{"model": "qwen4", "x": Infinity}', id="infinity"),
+        pytest.param(b'{"model": "qwen4", "x": 1e400}', id="overflow-exponent"),
+        pytest.param(
+            b'{"model": "qwen4", "nest": {"s": "\\ud800"}}', id="lone-surrogate"
+        ),
+    ],
+)
+async def test_unserializable_request_body_maps_to_400(raw):
+    # Zero outbound sends: the refusal happens at the encoding
+    # boundary, BEFORE any destination call.
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"id": "x", "model": "qwen4"})
+
+    app = app_for(handler=handler)
+    async with client_for(app) as client:
+        r = await client.post(
+            "/v1/chat/completions",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "invalid_request_error"
+    assert seen == []
+
+
+async def test_stream_must_be_boolean():
+    # A string-valued stream ("false") is truthy and would select
+    # streaming; a non-boolean stream is a client error (400), never
+    # silently reinterpreted.
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"id": "x", "model": "qwen4"})
+
+    app = app_for(handler=handler)
+    for raw in (
+        b'{"model": "qwen4", "stream": "false"}',
+        b'{"model": "qwen4", "stream": "true"}',
+        b'{"model": "qwen4", "stream": 1}',
+    ):
+        async with client_for(app) as client:
+            r = await client.post(
+                "/v1/chat/completions",
+                content=raw,
+                headers={"content-type": "application/json"},
+            )
+        assert r.status_code == 400, raw
+    assert seen == []
+
+
+async def test_unencodable_response_field_non_stream_survives():
+    # A destination reply with a model + a lone-surrogate field: the
+    # rewrite re-serializes, so an unencodable field must not raise
+    # UnicodeEncodeError (raw 500). Safe encoding keeps it decodable.
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=b'{"model": "qwen4", "field": "\\ud800"}',
+            headers={"content-type": "application/json"},
+        )
+
+    app = app_for(handler=handler)
+    async with client_for(app) as client:
+        r = await client.post("/v1/chat/completions", json=chat())
+    assert r.status_code == 200
+    body = r.json()  # decodable JSON
+    assert body["model"] == "qwen4"  # rewritten to the presented name
+
+
+async def test_unencodable_sse_field_stream_survives():
+    # Streaming: an unencodable SSE field must not crash the relay
+    # mid-stream; the stream completes and every data line decodes.
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=b'data: {"model": "qwen4", "field": "\\ud800"}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    app = app_for(handler=handler)
+    raw = await post_stream_raw(app, chat(stream=True))
+    assert b"[DONE]" in raw  # the stream ran to completion
+    for line in raw.split(b"\n"):
+        if line.startswith(b"data:"):
+            payload = line[len(b"data:") :].strip()
+            if payload and payload != b"[DONE]":
+                json.loads(payload)  # every data line decodes
+
+
+async def test_valid_non_ascii_response_round_trips_raw():
+    # Guard: the unencodable-field fallback must NOT escape valid
+    # non-ASCII - normal text stays byte-faithful (raw UTF-8).
+    def handler(request):
+        return httpx.Response(
+            200,
+            content='{"model": "qwen4", "field": "café 中文"}'.encode(),
+            headers={"content-type": "application/json"},
+        )
+
+    app = app_for(handler=handler)
+    async with client_for(app) as client:
+        r = await client.post("/v1/chat/completions", json=chat())
+    assert r.status_code == 200
+    assert "café".encode() in r.content  # raw UTF-8, not \u-escaped
+    assert r.json()["field"] == "café 中文"
+
+
+def _reject_non_json_number(value):
+    raise AssertionError(f"non-JSON numeric token: {value}")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
+@pytest.mark.parametrize("finite", [False, True], ids=["overflow", "finite"])
+async def test_response_rewrite_never_emits_non_finite_numbers(stream, finite):
+    score = b"1e300" if finite else b"1e400"
+    body = b'{"model": "Qwen4-35B-A3B", "nested": [{"score": ' + score + b"}]}"
+    error = {
+        "error": {
+            "code": 502,
+            "message": "destination response cannot be serialized",
+            "type": "server_error",
+        }
+    }
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.url.host)
+        if not stream:
+            return httpx.Response(200, content=body)
+        chunks = [CHAT_LINE + b"\n\n", b"data: " + body + b"\n\ndata: [DONE]\n\n"]
+        return httpx.Response(200, stream=_FixedStream(chunks))
+
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url=DEST),
+            Destination(id="d2", base_url="http://other.invalid"),
+        ]
+    )
+    registry.update_models(
+        ingested_origin("http://other.invalid"), {"Qwen4-35B-A3B": {}}
+    )
+    app = app_for(registry=registry, handler=handler)
+    expected = {"model": "qwen4", "nested": [{"score": 1e300}]}
+    if stream:
+        raw = await post_stream_raw(app, chat(stream=True))
+        first, second, *rest = parse_sse_events(raw)
+        assert (
+            json.loads(first, parse_constant=_reject_non_json_number)["model"]
+            == "qwen4"
+        )
+        decoded = json.loads(second, parse_constant=_reject_non_json_number)
+        assert decoded == (expected if finite else error)
+        assert rest == ([b"[DONE]"] if finite else [])
+    else:
+        async with client_for(app) as client:
+            response = await client.post("/v1/chat/completions", json=chat())
+        decoded = response.json(parse_constant=_reject_non_json_number)
+        assert decoded == (expected if finite else error)
+        assert response.status_code == (200 if finite else 502)
+    assert attempts == ["dest.invalid"]
+
+
 async def test_unknown_route_is_404():
     # Wire contract: unknown routes -> 404. Framework-
     # provided behavior, now pinned against the gateway's OWN face.
@@ -719,16 +1175,54 @@ async def test_missing_destination_key_file_is_503_never_raw_500(tmp_path):
     key.unlink()  # the operator deletes the file mid-run
     async with client_for(app) as client:
         r = await client.post("/v1/chat/completions", json=chat())
-    assert r.status_code == 503
-    body = r.json()
-    assert body["error"]["code"] == 503
-    assert body["error"]["type"] == "server_error"
-    assert str(tmp_path) not in r.text  # no paths leak into the body
+    _assert_fail_closed_503(r, str(tmp_path))  # no paths leak into the body
     # streaming mode: the same mapped error, never a dead stream
     async with client_for(app) as client:
         r2 = await client.post("/v1/chat/completions", json=chat(stream=True))
     assert r2.status_code == 503
     assert r2.json()["error"]["code"] == 503
+
+
+# Bad key content for the face-level fixture: distinct literals from
+# the adapter unit fixture so the two do not share a token block. Each
+# marker is asserted ABSENT from the client body (the error path never
+# quotes key content).
+_FACE_BAD_KEYS = [
+    ("bom", "\ufeffZZ-BOM-SECRET\n".encode(), "ZZ-BOM-SECRET"),
+    ("non-ascii", "café-ZZ-NA-SECRET\n".encode(), "ZZ-NA-SECRET"),
+    ("invalid-utf8", b"\x80ZZ-IU8\n", "ZZ-IU8"),
+]
+
+
+@pytest.mark.parametrize(("label", "raw", "marker"), _FACE_BAD_KEYS)
+async def test_mid_run_unencodable_key_file_maps_to_503_not_400(
+    tmp_path, label, raw, marker
+):
+    # A destination key file swapped mid-run to content that cannot be
+    # sent as a header value is a LOCAL credential problem: the face
+    # maps it to a fail-closed 503 with a GENERIC message (no file
+    # path, no key content), NEVER a client 400 and never a raw 500.
+    # The valid-key request before the swap proves the routing and the
+    # recorded authorization header.
+    key = tmp_path / "dest.key"
+    key.write_text("good-key-one\n")
+    seen: list[str | None] = []
+
+    def handler(request):
+        seen.append(request.headers.get("authorization"))
+        return _echo_handler(request)
+
+    registry = DestinationRegistry(
+        [Destination(id="d1", base_url=DEST, api_key_file=key)]
+    )
+    app = app_for(registry=registry, handler=handler)
+    async with client_for(app) as client:
+        r = await client.post("/v1/chat/completions", json=chat())
+        assert r.status_code == 200
+        assert seen == ["Bearer good-key-one"]
+        key.write_bytes(raw)  # mid-run replacement with bad content
+        r = await client.post("/v1/chat/completions", json=chat())
+    _assert_fail_closed_503(r, "dest.key", marker)  # no path, no key content
 
 
 # -- response-side JSON depth discipline --------------------------------------------
@@ -810,7 +1304,7 @@ async def test_adapter_default_timeout_unchanged(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _SpyClient)
     await send_chat(
         [_single_candidate()],
-        {"model": "m"},
+        [{"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(_echo_handler),
     )
@@ -822,7 +1316,7 @@ async def test_adapter_timeout_params_build_httpx_timeout(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _SpyClient)
     await send_chat(
         [_single_candidate()],
-        {"model": "m"},
+        [{"model": "m"}],
         stream=False,
         transport=httpx.MockTransport(_echo_handler),
         connect_timeout=1.5,
@@ -844,7 +1338,7 @@ def _recording_send_chat(recorded: dict):
 
     async def fake_send_chat(  # noqa: PLR0913 -- the stand-in mirrors send_chat's signature exactly
         candidates,
-        body,
+        bodies,
         *,
         stream,
         transport=None,
@@ -854,7 +1348,7 @@ def _recording_send_chat(recorded: dict):
         recorded["connect"] = connect_timeout
         recorded["read"] = read_timeout
         return (
-            httpx.Response(200, json={"model": body["model"], "choices": []}),
+            httpx.Response(200, json={"model": bodies[0]["model"], "choices": []}),
             candidates[0],
         )
 

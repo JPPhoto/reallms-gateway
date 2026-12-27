@@ -21,6 +21,10 @@ it and adds nothing new). A destination's ``models`` list seeds its
 known model set (empty hints) at registry construction, so routing
 and the presented view work before the first probe; a successful
 probe REPLACES the set via :meth:`DestinationRegistry.update_models`.
+An origin binds ONE key-file binding: destinations sharing an origin
+must share the same ``api_key_file`` (or none) - registration refuses
+conflicting bindings, because the model sets and health pool by origin
+while the adapter sends each candidate's own key.
 
 Selection: candidates whose known model set contains at least one
 model mapping to the presented name via
@@ -64,28 +68,51 @@ from reallms_gateway.gateway.mapping import map_model
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
-# Userinfo mask for error messages: everything between "//" and the
-# "@" that ends the userinfo (the last one before the first /, ?, or #).
-_USERINFO = re.compile(r"//[^/?#]*@")
 # Credential-shaped garbage urlsplit never parses as userinfo: an
 # authority carrying a colon, with an @ later in the URL (a delimiter
-# precedes the @), e.g. "http://user:sec/ret@host". Masked like
-# userinfo so refusals never echo it. A clean "host:port" authority
-# with no @ after a delimiter is untouched.
+# precedes the @), e.g. "http://user:sec/ret@host". Refusals never
+# echo any part of it - the host urlsplit would extract from such an
+# authority IS the garbage. A clean "host:port" authority with no @
+# after a delimiter is untouched.
 _CRED_GARBAGE = re.compile(r"//[^/?#]*:[^/?#]*(?=[/?#][\s\S]*@)")
+
+# Refusal-message placeholder for when no origin can be obtained safely.
+_NO_SAFE_ORIGIN = "<no safe origin>"
 
 
 class RegistryError(Exception):
     """Invalid destination input; fail fast with a precise message."""
 
 
-def _redact_url(value: str) -> str:
-    """The URL as it may appear in an error message: userinfo masked,
-    so embedded credentials never reach startup stderr or the reload
-    fail-safe log. Regex-based (no parsing): the mask also covers URLs
-    urlsplit itself rejects (e.g. an invalid IPv6 literal carrying
-    credentials)."""
-    return _CRED_GARBAGE.sub("//", _USERINFO.sub("//", value))
+def _safe_origin(value: str) -> str:
+    """The diagnostic-safe echo of a rejected URL: the normalized
+    origin (scheme://host[:port], IPv6 re-bracketed, default port
+    stripped) when it can be obtained safely, else
+    ``_NO_SAFE_ORIGIN``. Refusal messages reach startup stderr AND
+    the reload fail-safe log, and a pasted URL can carry a token in
+    its userinfo, path, query or fragment - none of those ever reach
+    the message (an origin excludes all of them by construction).
+    Credential-shaped authority garbage is never echoed at all, and a
+    malformed port is dropped from the echo (it is the offending
+    field)."""
+    if _CRED_GARBAGE.search(value):
+        return _NO_SAFE_ORIGIN
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+    except ValueError:
+        return _NO_SAFE_ORIGIN
+    if not host:
+        return _NO_SAFE_ORIGIN
+    if ":" in host:  # IPv6 literal: re-bracket for the wire
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None and port != _DEFAULT_PORTS.get(parts.scheme):
+        return f"{parts.scheme}://{host}:{port}"
+    return f"{parts.scheme}://{host}"
 
 
 def _split_origin(value: str, *, allow_path: bool) -> str:
@@ -93,38 +120,49 @@ def _split_origin(value: str, *, allow_path: bool) -> str:
 
     Embedded credentials, query, fragment, and (unless ``allow_path``)
     any path are rejected. Default ports are stripped; IPv6 hosts are
-    re-bracketed. Syntax refusals (unparsable URL, malformed port,
-    invalid IPv6 literal) carry fixed wording - the port-refusal text
-    quotes the offending port string, so with credential-shaped
-    garbage in the authority a fixed reason names the failure without
-    echoing it.
+    re-bracketed. Refusals name the offending field and reason and
+    echo only a safely-obtainable origin (``_safe_origin``): raw paths,
+    query strings, fragments, userinfo and parser messages that echo
+    input never reach startup stderr or the reload fail-safe log.
     """
     try:
         parts = urlsplit(value)
+    except ValueError as exc:
+        raise RegistryError(
+            f"invalid base URL {_safe_origin(value)!r}: unparsable"
+        ) from exc
+    try:
         port = parts.port
     except ValueError as exc:
-        detail = ": invalid port" if _CRED_GARBAGE.search(value) else f": {exc}"
-        raise RegistryError(f"invalid base URL {_redact_url(value)!r}{detail}") from exc
+        raise RegistryError(
+            f"invalid base URL {_safe_origin(value)!r}: invalid port"
+        ) from exc
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise RegistryError(
-            f"base URL must be http(s) with a host: {_redact_url(value)!r}"
+            f"base URL must be http(s) with a host: {_safe_origin(value)!r}"
         )
     if parts.username is not None or parts.password is not None:
         raise RegistryError(
-            f"embedded credentials are rejected: {_redact_url(value)!r}"
+            f"embedded credentials are rejected: {_safe_origin(value)!r}"
         )
     if parts.query or parts.fragment:
-        raise RegistryError(f"query/fragment are rejected: {_redact_url(value)!r}")
+        raise RegistryError(f"query/fragment are rejected: {_safe_origin(value)!r}")
     if not allow_path and parts.path not in ("", "/"):
         raise RegistryError(
-            f"path is rejected (fixed origin required): {_redact_url(value)!r}"
+            f"path is rejected (fixed origin required): {_safe_origin(value)!r}"
         )
     host = parts.hostname
     if ":" in host:  # IPv6 literal: re-bracket for the wire
         host = f"[{host}]"
+    origin = f"{parts.scheme}://{host}"
     if port is not None and port != _DEFAULT_PORTS[parts.scheme]:
-        return f"{parts.scheme}://{host}:{port}"
-    return f"{parts.scheme}://{host}"
+        origin += f":{port}"
+    try:
+        # Check the longest URL we send, including the route suffix.
+        httpx.URL(origin + "/v1/chat/completions")
+    except httpx.InvalidURL:
+        raise RegistryError("invalid base URL: rejected by HTTPX") from None
+    return origin
 
 
 def normalize_base_url(value: str) -> str:
@@ -219,23 +257,46 @@ class CandidateHealth:
     """One candidate's health record. ``state`` is ``alive`` / ``dead``
     / ``unknown``; ``unknown`` = no probe evidence (neutral standing).
     ``last_seen`` is the scheduler-clock time of the last SUCCESSFUL
-    probe. ``last_attempt`` is the scheduler-clock time of the last
-    probe ATTEMPT - recorded on EVERY attempt, success or failure (the
-    request-driven top-up staleness gate reads it; None = never
-    attempted). ``context`` / ``thinking`` are the capability snapshot
-    derived from the candidate's model hints. ``dead`` means fresh
-    probe evidence of down AFTER liveness was observed - a destination
-    that ignores probes is kept ``unknown`` (never permanently
-    demoted); that gate lives in the probe scheduler, this record
-    stores what it is told. Replaced wholesale via
-    :meth:`DestinationRegistry.set_health` on the event loop - never
-    mutated in place."""
+    probe OR served request. ``last_attempt`` is the scheduler-clock
+    time of the last probe ATTEMPT - recorded on EVERY attempt, success
+    or failure (the request-driven top-up staleness gate reads it;
+    None = never attempted). ``context`` / ``thinking`` are the
+    capability snapshot derived from the candidate's model hints.
+    ``chat_proven`` marks positive evidence that came from a
+    successfully served request (set only by request-success
+    promotion); ``discovery_ok`` marks a successfully observed
+    discovery probe. The probe scheduler decides with these two
+    whether a failed probe constitutes outage evidence: a failed
+    discovery ping proves nothing about a chat-only destination (it
+    serves requests without ever answering probes), while a
+    discovery-proven candidate that stops answering is fresh outage
+    evidence. ``dead`` means fresh probe evidence of down AFTER
+    liveness was observed - a destination that ignores probes is kept
+    ``unknown`` (never permanently demoted); that gate lives in the
+    probe scheduler, this record stores what it is told. Replaced
+    wholesale via :meth:`DestinationRegistry.set_health` on the event
+    loop - never mutated in place."""
 
     state: str = HEALTH_UNKNOWN
     last_seen: float | None = None
     last_attempt: float | None = None
     context: int | None = None
     thinking: bool | None = None
+    chat_proven: bool = False
+    discovery_ok: bool = False
+
+
+def validate_key_bindings(destinations: Iterable[Destination]) -> None:
+    """Shared origin catalogs and health require one key-file binding per origin."""
+    by_origin: dict[str, Destination] = {}
+    for destination in destinations:
+        first = by_origin.setdefault(destination.base_url, destination)
+        if first.api_key_file != destination.api_key_file:
+            raise RegistryError(
+                f"conflicting key-file bindings at origin "
+                f"{destination.base_url!r}: destinations {first.id!r} "
+                f"and {destination.id!r} must share one binding"
+            )
 
 
 def _candidate(dest: Destination, models: dict[str, dict]) -> Candidate:
@@ -252,6 +313,7 @@ class DestinationRegistry:
 
     def __init__(self, destinations: Iterable[Destination] = ()):
         self._destinations = list(destinations)
+        validate_key_bindings(self._destinations)
         # normalized origin -> the destination's known model set
         # (seeded from `models`, refreshed by probes)
         self._models: dict[str, dict[str, dict]] = {}
@@ -278,7 +340,16 @@ class DestinationRegistry:
         ids are refused - one declared entry per destination id."""
         if any(item.id == destination.id for item in self._destinations):
             raise RegistryError(f"duplicate destination id: {destination.id!r}")
+        validate_key_bindings([*self._destinations, destination])
         self._destinations.append(destination)
+
+    def selection_key(self, candidate: Candidate) -> tuple[bool, bool, int]:
+        """Prefer live or unknown candidates, then explicit priority.
+
+        Stable sorting preserves declaration order for ties.
+        """
+        priority = candidate.destination.priority
+        return is_demoted(self, candidate.base_url), priority is None, priority or 0
 
     def select_candidates(
         self, presented_model: str, groups: Mapping[str, str]
@@ -289,30 +360,13 @@ class DestinationRegistry:
         declared priority come after prioritized ones in declaration
         order. Deterministic. (Merged endpoints are destinations - no
         separate fallback enumeration.)"""
-        selected = []
-        for index, dest in enumerate(self._destinations):
+        result = []
+        for dest in self._destinations:
             models = self._models.get(dest.base_url, {})
             if any(map_model(model, groups) == presented_model for model in models):
-                selected.append((dest, index, models))
-        selected.sort(
-            key=lambda row: (row[0].priority is None, row[0].priority or 0, row[1])
-        )
-        # DEFENSIVE COPY of the known model set - a request-path
-        # Candidate must never alias the registry internal dict
-        # (update_models mutates it in place). candidates() (the probe
-        # enumeration) KEEPS the live alias on purpose: probe delta
-        # reads depend on it.
-        result = [
-            _candidate(d, {m: dict(h) for m, h in models.items()})
-            for d, _, models in selected
-        ]
-        # Advisory health preference - fresh probed-down candidates
-        # demoted below alive/no-evidence ones, NEVER excluded. Stable
-        # sort: base order preserved within each group; without health
-        # records every candidate is neutral and the order is
-        # unchanged. The predicate is the exported single source of
-        # truth (is_demoted), also consumed by the policy seam.
-        result.sort(key=lambda item: is_demoted(self, item.base_url))
+                # Freeze the request's catalog before a probe can update it in place.
+                result.append(_candidate(dest, {m: dict(h) for m, h in models.items()}))
+        result.sort(key=self.selection_key)
         return result
 
     def candidates(self) -> list[Candidate]:

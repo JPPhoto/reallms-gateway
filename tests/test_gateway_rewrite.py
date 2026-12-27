@@ -23,6 +23,7 @@ import httpx
 from httpx import ASGITransport
 
 from reallms_gateway.gateway.registry import (
+    Candidate,
     Destination,
     DestinationRegistry,
     ingested_origin,
@@ -139,14 +140,7 @@ async def test_request_side_first_candidate_in_declared_order_wins():
         seen.append((request.url.host, json.loads(request.content)["model"]))
         return _echo_handler(request)
 
-    registry = DestinationRegistry(
-        [
-            Destination(id="d1", base_url="http://a.invalid:1", priority=0),
-            Destination(id="d2", base_url="http://b.invalid:2", priority=1),
-        ]
-    )
-    registry.update_models("http://a.invalid:1", {"A-model": {}})
-    registry.update_models("http://b.invalid:2", {"B-model": {}})
+    registry = _unequal_id_registry()
     app = create_gateway_app(
         registry, {"shared": "regex:^.*-model$"}, transport=httpx.MockTransport(handler)
     )
@@ -157,6 +151,135 @@ async def test_request_side_first_candidate_in_declared_order_wins():
     assert r.status_code == 200
     # Declared order: d1 (priority 0) serves; d2 is never called
     assert seen == [("a.invalid", "A-model")]
+
+
+# -- connect failover carries each candidate's own model ID ------------------
+
+
+def _unequal_id_registry():
+    """Two destinations under ONE group with DIFFERENT concrete IDs:
+    d1 serves A-model, d2 serves B-model; both map to ``shared``."""
+    registry = DestinationRegistry(
+        [
+            Destination(id="d1", base_url="http://a.invalid:1", priority=0),
+            Destination(id="d2", base_url="http://b.invalid:2", priority=1),
+        ]
+    )
+    registry.update_models("http://a.invalid:1", {"A-model": {}})
+    registry.update_models("http://b.invalid:2", {"B-model": {}})
+    return registry
+
+
+def _strict_failover_handler(seen):
+    """Strict fake for the unequal-ID failover tests: a.invalid refuses
+    connections (the failover trigger); b.invalid serves ONLY B-model -
+    any other ID gets 404, so a reused ID surfaces as 404, never 200.
+    Records ``(host, model)`` per attempt; answers JSON buffered and SSE
+    streaming."""
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append((request.url.host, body["model"]))
+        if request.url.host == "a.invalid":
+            raise httpx.ConnectError("refused")
+        if body["model"] != "B-model":
+            return httpx.Response(404, json={"error": {"message": "unknown model"}})
+        if body.get("stream"):
+            return _sse_response(
+                [
+                    (
+                        b'data: {"model": "B-model", "choices": [{"delta": '
+                        b'{"content": "hi"}}]}\n\n'
+                    ),
+                    b"data: [DONE]\n\n",
+                ]
+            )
+        return httpx.Response(
+            200,
+            content=_chat_response(body["model"]),
+            headers={"content-type": "application/json"},
+        )
+
+    return handler
+
+
+async def test_connect_failover_sends_each_candidates_own_model_id():
+    """Connect failover with unequal IDs: the first candidate refuses
+    connections; the failover attempt carries the SECOND candidate's own
+    concrete ID. The strict fake answers 404 to any ID it does not serve,
+    so reusing the first candidate's ID would surface as 404 - a healthy
+    backup must be reachable with its own ID."""
+    seen = []
+    app = create_gateway_app(
+        _unequal_id_registry(),
+        {"shared": "regex:^.*-model$"},
+        transport=httpx.MockTransport(_strict_failover_handler(seen)),
+    )
+    async with _client(app) as client:
+        r = await client.post(
+            "/v1/chat/completions", json={"model": "shared", "messages": []}
+        )
+    assert r.status_code == 200  # never 404 while a candidate serves the ID
+    # each attempt carries the ID its own destination serves
+    assert seen == [("a.invalid", "A-model"), ("b.invalid", "B-model")]
+    # the presented response model reflects the ID actually sent
+    assert r.json()["model"] == "shared"
+
+
+async def test_connect_failover_sends_each_candidates_own_model_id_streaming():
+    """The streaming mode of the same scenario: the failover attempt
+    carries the second candidate's own ID; the SSE model lines are
+    rewritten to the presented name."""
+    seen = []
+    app = create_gateway_app(
+        _unequal_id_registry(),
+        {"shared": "regex:^.*-model$"},
+        transport=httpx.MockTransport(_strict_failover_handler(seen)),
+    )
+    async with (
+        _client(app) as client,
+        client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={"model": "shared", "messages": [], "stream": True},
+        ) as r,
+    ):
+        assert r.status_code == 200
+        raw = b"".join([c async for c in r.aiter_bytes()])
+    assert seen == [("a.invalid", "A-model"), ("b.invalid", "B-model")]
+    assert raw.endswith(b"data: [DONE]\n\n")
+    model_lines = [line for line in raw.split(b"\n") if line.startswith(b"data: {")]
+    assert model_lines
+    for line in model_lines:
+        assert json.loads(line[len(b"data: ") :])["model"] == "shared"
+
+
+def test_candidate_model_resolution_passes_through_without_mapping():
+    """Per-candidate ID resolution: a candidate whose known set contains
+    no model mapping to the presented name sends the presented ID under
+    its own name (the mapping rule's pass-through); a candidate whose set
+    maps to the presented name sends its own concrete ID."""
+    from reallms_gateway.gateway.upstream import _candidate_model
+
+    def candidate(models):
+        return Candidate(
+            base_url="http://a.invalid:1",
+            request_url="http://a.invalid:1/v1",
+            models=models,
+            source="d1",
+            destination=Destination(id="d1", base_url="http://a.invalid:1"),
+        )
+
+    # the candidate's own ID maps to the presented name -> it wins
+    own = _candidate_model(
+        candidate({"Qwen4-35B-A3B": {}}), "shared", {"shared": "qwen4*"}
+    )
+    assert own == "Qwen4-35B-A3B"
+    # no model in the set maps to the presented name -> pass-through
+    passthrough = _candidate_model(
+        candidate({"Unrelated-8B": {}}), "shared", {"shared": "qwen4*"}
+    )
+    assert passthrough == "shared"
 
 
 async def test_request_side_preserves_non_ascii_content():

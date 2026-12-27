@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-27
+
+### Changed
+
+- HTTPX 0.28 or newer is required for strict JSON request encoding.
+- Destinations at the same normalized origin must share one key-file
+  path or all omit it. Startup, reload and import check this rule.
+
+### Fixed
+
+- Chat failover uses each destination's model ID. Round-robin retains
+  demoted destinations for connection failures.
+- A disconnect during streaming now releases the destination response
+  and client. A failed JSON rewrite produces a gateway error.
+- Reload rejects listener changes and applies updated request limits to
+  subsequent requests. Disabled INFO logging skips the live candidate view.
+- Successful chat requests survive overlapping probe failures, including
+  when both actions have the same timestamp.
+- Invalid destination URLs and parser limits produce configuration errors.
+  A closed output pipe no longer changes a successful import's exit status.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

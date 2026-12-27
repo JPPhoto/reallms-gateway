@@ -19,23 +19,16 @@ body_read_timeout_seconds = 30
 # (per-read for streaming).
 connect_timeout_seconds = 5.0
 inference_read_timeout_seconds = 7200.0
-# Probe knobs (advisory only - real requests are never gated by
-# probe state). Two-speed probing: a relaxed heartbeat over ALL
-# candidates + a request-driven top-up of the candidates serving the
-# requested model (stale-after gate); in-flight dedup + request-success
-# promotion.
+# Probes are advisory by default. The heartbeat covers all candidates.
+# Chat schedules a background probe for stale candidates serving that model.
 probe_timeout_seconds = 5.0
 heartbeat_interval_seconds = 300.0
 stale_after_seconds = 60.0
 # Degradation: "hide" (default) omits all-probed-down entries from
 # /v1/models (chat still attempted); "error" fails chat fast with 503.
 degradation_policy = "hide"
-# Selection strategy: precedence (default; declared order
-# verbatim), largest-context (context-hint sort; degrades to precedence
-# without hints), round-robin (rotates within the non-demoted subset;
-# state per model-group / override name - pass-through IDs without an
-# override share ONE global rotation instance;
-# in-memory, resets on reload/restart).
+# Precedence (default) orders by health, priority and declaration.
+# Alternatives are largest-context and round-robin.
 selection_policy = "precedence"
 # Unauthenticated-mode Host-header defense (DNS-rebinding guard):
 # a foreign Host gets a 403. Docker bridge port publishing hides the
@@ -65,7 +58,8 @@ selection_policy = "precedence"
 # Declared destinations. Destinations are UNIFORM OpenAI-compatible
 # endpoints (no backend-specific adapter or cache surface). Lower
 # priority sorts earlier; candidates without priority come after, in
-# declaration order.
+# declaration order. Entries sharing a normalized origin must use
+# the same api_key_file path or all omit it.
 [gateway.destinations."router"]
 base_url = "http://127.0.0.1:8080"
 priority = 0

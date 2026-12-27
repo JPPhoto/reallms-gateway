@@ -18,6 +18,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The type gate needs the runtime dependencies importable:
+      # pyproject sets ignore_missing_imports, so without them every
+      # httpx/fastapi/uvicorn attribute checks as Any and real type
+      # errors in dependency usage pass silently.
+      - name: Install project dependencies
+        run: python -m pip install -e ".[dev]"
+
       - name: Install lint/type tools
         run: python -m pip install "ruff==0.17.8" "mypy==2.5.0"
 

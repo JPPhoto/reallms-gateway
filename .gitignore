@@ -6,6 +6,7 @@ docs/handoffs/
 config.toml
 /config/
 *-api-key*.txt
+*-upstream-key*.txt
 *.lock
 dist/
 build/

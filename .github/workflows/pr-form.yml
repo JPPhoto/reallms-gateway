@@ -59,9 +59,12 @@ jobs:
           MARKER='<!-- pr-form-check -->'
           { echo "$MARKER"; echo; cat /tmp/findings.txt; } > /tmp/comment.md
           # At most one bot comment per PR: update the existing one,
-          # or post a new one.
+          # or post a new one. The selector requires the automation
+          # identity and the marker as the exact first line, so a
+          # contributor quoting the marker is never selected.
           comment_id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-            --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" | head -n1)
+            | python3 .github/scripts/select_pr_comment.py \
+                --marker "$MARKER" --author 'github-actions[bot]')
           jq -n --rawfile body /tmp/comment.md '{body: $body}' > /tmp/comment.json
           if [ -n "$comment_id" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" \
@@ -90,8 +93,11 @@ jobs:
           MARKER='<!-- pr-form-check -->'
           # Tolerate the label being absent.
           gh pr edit "$PR" --repo "$REPO" --remove-label form-incomplete || true
+          # Same selector as the failing path: only the automation's own
+          # comment is ever deleted.
           comment_id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-            --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" | head -n1)
+            | python3 .github/scripts/select_pr_comment.py \
+                --marker "$MARKER" --author 'github-actions[bot]')
           if [ -n "$comment_id" ]; then
             gh api -X DELETE "repos/$REPO/issues/comments/$comment_id"
           fi

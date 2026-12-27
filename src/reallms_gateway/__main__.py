@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -33,12 +34,17 @@ def _candidates_by_model(registry, groups, live_health=False):
     from reallms_gateway.gateway.disclosure import CandidateSummary
     from reallms_gateway.gateway.mapping import append_presented
 
-    names: list[str] = []
+    # Group live candidates before sorting so name order follows first
+    # appearance and reporting needs no per-request catalog copies.
+    serving: dict[str, list] = {}
     for item in registry.candidates():
+        names: list[str] = []
         append_presented(names, item.models, groups)
+        for name in names:
+            serving.setdefault(name, []).append(item)
     result = {}
-    for name in names:
-        rows = registry.select_candidates(name, groups)
+    for name, rows in serving.items():
+        rows.sort(key=registry.selection_key)
         result[name] = tuple(
             CandidateSummary(
                 item.source,
@@ -204,6 +210,13 @@ def _availability_sink(registry, groups, *, views=True):
     only."""
 
     def emit(event):
+        log = logging.getLogger(__name__)
+        if not log.isEnabledFor(logging.INFO):
+            # The availability lines and the candidate view log at INFO:
+            # with the effective level above it, NOTHING would be logged,
+            # so skip the enrichment AND the candidate-view build. The
+            # view would scan the catalog on the serving event loop.
+            return
         if event.consequence is None:
             consequence = _view_consequence(registry, groups, event)
             if consequence:
@@ -218,7 +231,7 @@ def _availability_sink(registry, groups, *, views=True):
             # the availability line: no line, no view.
             from reallms_gateway.gateway.disclosure import render_candidate_view
 
-            logging.getLogger(__name__).info(
+            log.info(
                 render_candidate_view(
                     _candidates_by_model(registry, groups, live_health=True)
                 )
@@ -260,6 +273,10 @@ def _build_gateway_state(config):
         overrides,
         config.gateway_host_check,
         scheduler,
+        config.max_request_bytes,
+        config.body_read_timeout_seconds,
+        config.gateway_connect_timeout_seconds,
+        config.gateway_inference_read_timeout_seconds,
     )
 
 
@@ -321,7 +338,10 @@ async def _reload_gateway(state, config_path) -> bool:
     reload never is); rebuild EVERYTHING before any
     swap (registry - seeded model sets included, groups, credentials -
     key files re-read, strategy instances - rotation resets, probe
-    scheduler with the new knobs);
+    scheduler with the new knobs); a config that changes the listener
+    host/port is REFUSED before any swap (the socket lives outside the
+    swappable state - the old listener keeps serving under the old
+    configuration);
     the OLD probe scheduler is stopped only AFTER a committed build (an
     aborted reload never stops it - the fail-safe row keeps the old
     state FULLY serving, probing included); ONE assignment swaps
@@ -359,6 +379,23 @@ async def _reload_gateway(state, config_path) -> bool:
             "config reload aborted (%s: %s); keeping the old state",
             type(exc).__name__,
             exc,
+        )
+        return False
+    # The listener lives OUTSIDE the swappable state: uvicorn's socket
+    # keeps the bind it started with. A config that moves the bind
+    # would swap the state under a listener still bound to the old
+    # address (credentials could drop while the old listener stays
+    # exposed) - refuse BEFORE any state change; the OLD listener
+    # keeps serving under the OLD configuration. Body limits and
+    # request timeouts ARE part of the swappable state: a committed
+    # reload applies them to subsequent requests.
+    if (config.host, config.port) != (state.host, state.port):
+        log.error(
+            "config reload refused: host/port changes require a restart; "
+            "the old listener keeps serving on %s:%s with the old "
+            "configuration",
+            state.host,
+            state.port,
         )
         return False
     old = state.current
@@ -410,13 +447,14 @@ async def _reload_gateway(state, config_path) -> bool:
     for item in replacement.registry.destinations:
         if item.id not in old_ids:
             sink(AvailabilityEvent(item.id, "registered", None, "registered"))
-    log.info(
-        render_candidate_view(
-            _candidates_by_model(
-                replacement.registry, replacement.groups, live_health=True
+    if log.isEnabledFor(logging.INFO):
+        log.info(
+            render_candidate_view(
+                _candidates_by_model(
+                    replacement.registry, replacement.groups, live_health=True
+                )
             )
         )
-    )
     return True
 
 
@@ -564,10 +602,11 @@ def _bake_config(config_path: str, opencode_paths: list[str]) -> int:  # noqa: P
             # Post-write verification gate: the temp file must load
             # exactly the way serve loads the config (TOML + schema +
             # relative-path resolution) BEFORE it replaces the
-            # original. Every serialization gap and every concurrent-
-            # edit race (a table re-declared by an editor between the
-            # merge's read and this write) becomes a clean refusal -
-            # the original file stays intact.
+            # original, so a serialization gap - or a concurrent edit
+            # that makes the merge invalid - is a clean refusal and the
+            # original stays intact. It is NOT a guard against every
+            # concurrent edit: a writer whose change still yields a valid
+            # file is overwritten by the replace (last-writer-wins).
             try:
                 load_config(handle.name)
             except ConfigError as exc:
@@ -581,7 +620,26 @@ def _bake_config(config_path: str, opencode_paths: list[str]) -> int:  # noqa: P
             except OSError:
                 pass  # best-effort cleanup; the refusal propagates
             raise
-    print("\n".join(lines))
+    # The os.replace above is the COMMIT point: the merged config is
+    # already on disk. The summary is reporting only - a failure to emit
+    # it (a broken output pipe, or a stream that cannot encode a provider
+    # name) must NOT flip the exit code or surface as a configuration
+    # refusal, which would tell the caller the file is unchanged.
+    # Best-effort emit; the bake has already succeeded.
+    summary = "\n".join(lines)
+    with contextlib.suppress(OSError, ValueError):
+        try:
+            print(summary)
+        except UnicodeEncodeError:
+            print(summary.encode("ascii", "backslashreplace").decode("ascii"))
+    # A buffered write can succeed even after the reader has gone.
+    # Close a failed stream so Python won't retry at exit and return 120.
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError):
+                sys.stdout.close()
     return 0
 
 
@@ -669,7 +727,12 @@ def main(argv: list[str] | None = None) -> int:
     from reallms_gateway.gateway.state import AppState
     from reallms_gateway.gateway.upstream import create_gateway_app
 
-    state = AppState(snapshot, log_level=config.gateway_log_level)
+    state = AppState(
+        snapshot,
+        log_level=config.gateway_log_level,
+        host=config.host,
+        port=config.port,
+    )
     # SIGHUP schedules the serialized reload on the serving loop (the
     # app lifespan registers the handler when supported; otherwise
     # config changes require a restart).
@@ -687,14 +750,24 @@ def main(argv: list[str] | None = None) -> int:
         connect_timeout_seconds=config.gateway_connect_timeout_seconds,
         inference_read_timeout_seconds=config.gateway_inference_read_timeout_seconds,
         # The body-size discipline carries the operator's configured
-        # values - not the defaults.
+        # values - not the defaults. The state snapshot holds the
+        # same values (the request path reads them from there, so a
+        # reload applies new ones to subsequent requests); the
+        # kwargs feed the initial snapshot on the no-holder path.
         max_request_bytes=config.max_request_bytes,
         body_read_timeout_seconds=config.body_read_timeout_seconds,
     )
     import uvicorn
 
     uvicorn.run(
-        app, host=config.host, port=config.port, log_level=config.gateway_log_level
+        app,
+        host=config.host,
+        port=config.port,
+        # uvicorn's log-level table is lowercase-only at the declared
+        # minimum version (an uppercase level raises KeyError there);
+        # the internal convention stays uppercase for the logging
+        # module, so the knob is lowercased AT this boundary only.
+        log_level=config.gateway_log_level.lower(),
     )
     return 0
 

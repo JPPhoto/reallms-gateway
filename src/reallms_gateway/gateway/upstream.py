@@ -62,7 +62,7 @@ import hmac
 import json
 import logging
 import signal
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import cast
@@ -75,6 +75,7 @@ from reallms_gateway.gateway.adapter import (
     AllCandidatesUnreachable,
     DestinationCredentialError,
     DestinationHTTPError,
+    RequestSerializationError,
     send_chat,
 )
 from reallms_gateway.gateway.mapping import append_presented, map_model
@@ -93,8 +94,8 @@ from reallms_gateway.gateway.state import AppState, GatewayState, per_request_lo
 
 # The gateway chat path enforces the body-size discipline:
 # Content-Length pre-check + bounded read that cannot be dribbled.
-# Defaults mirror the [gateway] knob defaults; the assembly passes the
-# configured values via max_request_bytes / body_read_timeout_seconds.
+# Defaults mirror the [gateway] knob defaults; the configured values
+# live in the state snapshot (the request path reads them per request).
 _DEFAULT_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 _DEFAULT_BODY_READ_TIMEOUT_SECONDS = 30.0
 
@@ -111,41 +112,64 @@ logger = logging.getLogger(__name__)
 class RequestContext:
     """Request context: routing info captured at admission.
 
-    ``presented_model``/``mapped_model`` drive the ``model``-field
-    rewrite in both directions; ``candidates`` is the admitted (post-policy)
-    candidate set frozen at admission - the REAL in-flight freeze (a
-    mid-call availability change never mutates an in-flight request).
-    Capability hints travel with the candidates' model sets; the policy
-    seam re-derives the per-presented metadata from them at request
-    time (no separate snapshot field). Probe attribution and the policy
-    seam extend it."""
+    ``presented_model`` drives the response-side rewrite;
+    ``mapped_models`` (PARALLEL to ``candidates``) carries the concrete
+    model ID each attempt sends - resolved per candidate from that
+    candidate's frozen model set, because a presented name can span
+    destinations with DIFFERENT concrete IDs and every attempt must
+    carry the ID its own destination serves. ``candidates`` is the
+    admitted (post-policy) candidate set frozen at admission - the
+    REAL in-flight freeze (a mid-call availability change never
+    mutates an in-flight request). The destination-call timeouts ride
+    the same freeze: captured from the admission snapshot, a mid-call
+    reload never changes them (the body-size limits are consumed
+    BEFORE admission and read from the same snapshot at that point).
+    Capability hints travel with the candidates' model sets; the
+    policy seam re-derives the per-presented metadata from them at
+    request time (no separate snapshot field). Probe attribution and
+    the policy seam extend it."""
 
     presented_model: str
-    mapped_model: str
+    mapped_models: tuple[str, ...]
     candidates: tuple[Candidate, ...]
+    connect_timeout_seconds: float
+    inference_read_timeout_seconds: float
 
 
-def _mapped_model(
-    presented: str, candidates: list[Candidate], groups: Mapping[str, str]
+def _candidate_model(
+    candidate: Candidate, presented: str, groups: Mapping[str, str]
 ) -> str:
-    """Request side: the first candidate (admitted order) whose known
-    model set contains a model mapping to ``presented`` wins; else the
-    ID passes through under its own name."""
-    for candidate in candidates:
-        for model in candidate.models:
-            if map_model(model, groups) == presented:
-                return model
+    """The concrete model ID ONE candidate's attempt sends: the first
+    model in the candidate's known model set that maps to ``presented``;
+    else the ID passes through under its own name. Resolved PER
+    candidate - a presented name can span destinations whose concrete
+    IDs differ."""
+    for model in candidate.models:
+        if map_model(model, groups) == presented:
+            return model
     return presented
 
 
 def _admission_context(
-    presented: str, candidates: list[Candidate], groups: Mapping[str, str]
+    presented: str,
+    candidates: list[Candidate],
+    groups: Mapping[str, str],
+    connect_timeout_seconds: float,
+    inference_read_timeout_seconds: float,
 ) -> RequestContext:
     """Capture the request context at admission (before any destination call).
     The capability hints live in the candidates themselves; the policy
-    seam derives the metadata per presented model at request time."""
+    seam derives the metadata per presented model at request time.
+    ``mapped_models`` resolves the per-candidate concrete ID from each
+    candidate's frozen model set. The destination-call timeouts are
+    frozen with the rest of the admission snapshot: a mid-call reload
+    never changes them."""
     return RequestContext(
-        presented, _mapped_model(presented, candidates, groups), tuple(candidates)
+        presented,
+        tuple(_candidate_model(item, presented, groups) for item in candidates),
+        tuple(candidates),
+        connect_timeout_seconds,
+        inference_read_timeout_seconds,
     )
 
 
@@ -203,18 +227,30 @@ def _presented_view(
     omits entries whose candidates ALL carry fresh probed-down evidence;
     ``error`` keeps every entry (the chat path fail-fasts instead)."""
     order: list[str] = []
+    # ONE-pass grouping: per presented name, the serving candidates
+    # together with their capability hints FOR that name. The hints are
+    # extracted DURING the same enumeration - each model is mapped and
+    # bucketed exactly once - so the read-only view performs NO
+    # per-name re-scan of a candidate's model set and NO per-name
+    # model-dict copy. Enumeration cost is one pass over the
+    # candidates regardless of how many names they span.
+    serving: dict[str, list[tuple[Candidate, dict]]] = {}
     for candidate in registry.candidates():
         append_presented(order, candidate.models, groups)
+        hints_by_name: dict[str, dict] = {}
+        for model, hints in candidate.models.items():
+            hints_by_name.setdefault(map_model(model, groups), {})[model] = hints
+        for name, hints in hints_by_name.items():
+            serving.setdefault(name, []).append((candidate, hints))
     result = []
     for name in order:
-        candidates = registry.select_candidates(name, groups)
+        rows = serving.get(name, [])
+        candidates = [item for item, _ in rows]
         if not candidates or (
             degradation_policy == "hide" and _all_probed_down(registry, candidates)
         ):
             continue  # default: hide when no candidate serves it / all probed down
-        metadata = capability_metadata(
-            [_presented_hints(item, name, groups) for item in candidates]
-        )
+        metadata = capability_metadata([hints for _, hints in rows])
         entry = {
             "id": name,
             "object": "model",
@@ -256,14 +292,19 @@ def _foreign_host_error() -> JSONResponse:
     )
 
 
-def _transport_error_response(exc: Exception) -> JSONResponse:
-    """A non-connect transport failure (read timeout, reset connection,
-    protocol error) is the GATEWAY's own failure to reach/keep the
-    destination - never the destination's authoritative answer: mapped
-    to an OpenAI-shaped error (timeout -> 504, other transport error ->
-    502), never an escaping exception (raw ASGI 500 / dead stream).
-    Connect-level failures never get here: candidate failover consumes
-    them (AllCandidatesUnreachable -> 503)."""
+class _ResponseSerializationError(Exception):
+    """The rewritten response cannot be encoded as JSON."""
+
+
+def _destination_error_response(exc: Exception) -> JSONResponse:
+    """Map transport and rewrite failures to OpenAI-shaped errors.
+
+    Candidate failover handles connect-level failures before this mapping.
+    """
+    if isinstance(exc, _ResponseSerializationError):
+        return _error_response(
+            502, "destination response cannot be serialized", err_type="server_error"
+        )
     if isinstance(exc, httpx.TimeoutException):
         return _error_response(
             504, "destination response timed out", err_type="server_error"
@@ -274,10 +315,10 @@ def _transport_error_response(exc: Exception) -> JSONResponse:
 
 
 def _sse_error_frame(exc: Exception) -> bytes:
-    """The mapped transport error as ONE SSE data frame: the
+    """The mapped error as ONE SSE data frame: the
     mid-stream termination marker (headers are already sent, so the
     error cannot become a JSON error response)."""
-    return b"data: " + _transport_error_response(exc).body + b"\n\n"
+    return b"data: " + _destination_error_response(exc).body + b"\n\n"
 
 
 def _strip_host_port(value: str) -> str:
@@ -370,6 +411,24 @@ def _content_length_denial(request: Request, limit: int) -> JSONResponse | None:
     return _body_too_large_response(limit) if declared > limit else None
 
 
+def _dumps_response(value) -> bytes:
+    """Re-serialize a rewritten response value. Raw UTF-8
+    (ensure_ascii=False) keeps valid non-ASCII byte-faithful; a lone
+    surrogate (unencodable) falls back to ASCII escaping so the
+    rewrite NEVER raises UnicodeEncodeError mid-response / mid-stream
+    (the destination's unencodable field survives as an escape instead
+    of becoming a gateway 500)."""
+    try:
+        try:
+            return json.dumps(value, ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
+        except UnicodeEncodeError:
+            return json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    except ValueError:
+        raise _ResponseSerializationError from None
+
+
 def _rewrite_json(content: bytes, presented: str) -> bytes:
     """Response side (non-streaming): parse, rewrite ``model``
     destination -> presented, re-serialize - ONLY the model field
@@ -385,7 +444,7 @@ def _rewrite_json(content: bytes, presented: str) -> bytes:
     if not isinstance(value, dict) or "model" not in value:
         return content
     value["model"] = presented
-    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return _dumps_response(value)
 
 
 def _process_sse_line(line: bytes, presented: str) -> bytes:
@@ -410,9 +469,7 @@ def _process_sse_line(line: bytes, presented: str) -> bytes:
     if not isinstance(value, dict) or "model" not in value:
         return line  # nothing to rewrite: byte-exact
     value["model"] = presented
-    return (
-        b"data: " + json.dumps(value, ensure_ascii=False).encode("utf-8") + cr + b"\n"
-    )
+    return b"data: " + _dumps_response(value) + cr + b"\n"
 
 
 async def _rewrite_stream(stream, presented: str) -> AsyncIterator[bytes]:
@@ -432,11 +489,17 @@ async def _rewrite_stream(stream, presented: str) -> AsyncIterator[bytes]:
                 yield _process_sse_line(line + b"\n", presented)
         if buffer:
             yield buffer
-    except httpx.HTTPError as exc:
-        # a transport failure mid-stream cannot change the
+    except (httpx.HTTPError, _ResponseSerializationError) as exc:
+        # A mid-stream failure cannot change the
         # already-sent 200: terminate with ONE OpenAI-shaped error
-        # frame instead of a dead connection.
-        yield _sse_error_frame(exc)
+        # frame instead of a dead connection. The leading blank line
+        # puts the frame at an EVENT boundary: a pending data line
+        # (separator never arrived) is dispatched first, so a parser
+        # never joins the error payload into it. At an existing
+        # boundary it is a no-op (a blank line with no pending data
+        # dispatches nothing). An incomplete tail is never parsed and
+        # never relayed on the error path - the frame terminates.
+        yield b"\n" + _sse_error_frame(exc)
     finally:
         close = getattr(stream, "aclose", None)
         if close is not None:
@@ -455,30 +518,55 @@ def _relay_destination_error(response: httpx.Response) -> Response:
     return Response(response.content, status_code=response.status_code, headers=headers)
 
 
-async def _route_chat(  # noqa: PLR0913 -- the parameters are the request context plus the face's wiring inputs
+class _ChatStreamingResponse(StreamingResponse):
+    """StreamingResponse that releases the destination relay on EVERY
+    exit, including abandonment before the body starts. A client
+    disconnect during ``http.response.start`` (ASGI 2.4 send failure or
+    2.3 cancellation) means the body iterator may NEVER start, so its
+    generator ``finally`` cannot run; the relay (and thus the
+    destination response + client) would leak. Closing it here - after
+    ``super().__call__`` returns or raises - is the deterministic
+    cleanup point. ``aclose`` is idempotent, so the ordinary-completion
+    path (already closed by the rewrite stream) is a no-op."""
+
+    def __init__(self, content, *, relay: AsyncIterable[bytes], **kwargs):
+        super().__init__(content, **kwargs)
+        self._relay = relay
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            close = getattr(self._relay, "aclose", None)
+            if close is not None:
+                await close()
+
+
+async def _route_chat(  # noqa: PLR0913 -- the parameters are the admission context plus the injectable transport seam
     context: RequestContext,
-    body: dict,
+    bodies: list[dict],
     *,
     presented: str,
     is_stream: bool,
     registry: DestinationRegistry,
     transport,
-    connect_timeout: float | None,
-    read_timeout: float | None,
 ) -> Response:
     """Route ONE chat request over the ADMITTED (frozen) candidate
-    order through the failover transport: connect-level failures move
+    order through the failover transport: each attempt carries its own
+    body (the per-candidate model ID); connect-level failures move
     to the next candidate; every candidate is transport-eligible (backends
-    and users own model lifetimes). An empty candidate set or
-    connect-level exhaustion raises :class:`AllCandidatesUnreachable`
-    with the all-down 503 body (never a fabricated 200/SSE)."""
+    and users own model lifetimes). The destination-call timeouts ride
+    the admission snapshot (``context``): a mid-call reload never
+    changes them. An empty candidate set or connect-level exhaustion
+    raises :class:`AllCandidatesUnreachable` with the all-down 503
+    body (never a fabricated 200/SSE)."""
     response, serving = await send_chat(
         list(context.candidates),
-        body,
+        bodies,
         stream=is_stream,
         transport=transport,
-        connect_timeout=connect_timeout,
-        read_timeout=read_timeout,
+        connect_timeout=context.connect_timeout_seconds,
+        read_timeout=context.inference_read_timeout_seconds,
     )
     # Request-success promotion: a RETURNED response is 2xx by
     # contract (non-2xx raises DestinationHTTPError inside send_chat,
@@ -486,10 +574,14 @@ async def _route_chat(  # noqa: PLR0913 -- the parameters are the request contex
     # before building the response (stream and non-stream alike).
     promote_served(registry, serving)
     if is_stream:
-        # Contract: _rewrite_stream consumes or closes the
-        # iterator on every path (try/finally aclose).
-        return StreamingResponse(
-            _rewrite_stream(response, presented), media_type="text/event-stream"
+        # Contract: _rewrite_stream consumes or closes the iterator on
+        # every path (try/finally aclose); the response subclass ALSO
+        # closes the relay when the body is abandoned before it starts
+        # (client disconnect during http.response.start).
+        return _ChatStreamingResponse(
+            _rewrite_stream(response, presented),
+            media_type="text/event-stream",
+            relay=cast(AsyncIterable[bytes], response),
         )
     # non-stream contract: send_chat returns httpx.Response (the union's
     # other member only exists on the stream branch above).
@@ -528,8 +620,10 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
     ``connect_timeout_seconds``/``inference_read_timeout_seconds`` are
     the connect/read timeouts for destination calls;
     ``max_request_bytes``/``body_read_timeout_seconds`` mirror the
-    [gateway] body-size knobs (defaults = the knob defaults): the chat
-    path enforces the Content-Length pre-check + bounded read;
+    [gateway] body-size knobs (defaults = the knob defaults). These
+    four feed the INITIAL state snapshot only (the no-holder path
+    below): the request path ALWAYS reads them from the holder, so a
+    reload swap applies the new values to subsequent requests.
     ``global_api_key``/``model_keys`` are the credential surface
     (override = replacement). ``transport`` is injectable for tests
     (httpx.MockTransport); the default is the real network.
@@ -550,12 +644,14 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
 
     ``state`` is the OPTIONAL request-path state holder. When
     supplied, it FULLY REPLACES the captured parameters above
-    (registry/groups/credentials/strategies/degradation/scheduler all
-    live in ``state.current``) and the request path reads
+    (registry/groups/credentials/strategies/degradation/scheduler/
+    body limits and timeouts all live in ``state.current`` - the
+    captured parameters are inert) and the request path reads
     ``state.current.<field>`` PER REQUEST - a SIGHUP reload rebinds
     ``state.current`` atomically and the next request sees the new
     state (the Host-guard scope recomputes per request from the
-    holder, never frozen at construction). When omitted (None), an
+    holder, never frozen at construction; in-flight requests keep
+    their admitted values, limits included). When omitted (None), an
     internal holder is built from the captured parameters.
     ``registry``/``groups`` remain required unless ``state`` is given.
     """
@@ -575,6 +671,10 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
                 selection_policy_overrides or {},
                 host_check,
                 probe_scheduler,
+                max_request_bytes,
+                body_read_timeout_seconds,
+                connect_timeout_seconds,
+                inference_read_timeout_seconds,
             )
         )
 
@@ -693,18 +793,20 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
         ):
             return _foreign_host_error()
         # The body-size discipline: Content-Length pre-check AND a
-        # bounded read that cannot be dribbled. (The body-size knobs
-        # are NOT part of the reload swap - limitation: a restart
-        # applies new values.)
-        denied = _content_length_denial(request, max_request_bytes)
+        # bounded read that cannot be dribbled. The limits live in the
+        # per-request snapshot: a reload applies the new values to
+        # SUBSEQUENT requests; this request keeps the values it
+        # admitted with.
+        denied = _content_length_denial(request, current.max_request_bytes)
         if denied is not None:
             return denied
         try:
             raw = await asyncio.wait_for(
-                _read_body(request, max_request_bytes), body_read_timeout_seconds
+                _read_body(request, current.max_request_bytes),
+                current.body_read_timeout_seconds,
             )
         except _BodyTooLarge:
-            return _body_too_large_response(max_request_bytes)
+            return _body_too_large_response(current.max_request_bytes)
         except TimeoutError:
             # sanitized: no client data logged; a specific 408, never a
             # hang. The gateway face adds no request-level logging (the
@@ -749,6 +851,11 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
             return _auth_error()
         if not isinstance(presented, str) or not presented:
             return _error_response(400, "model is required and must be a string")
+        # `stream` must be a real boolean: a string ("false") is truthy
+        # and would silently select streaming. Refuse anything else.
+        stream_flag = payload.get("stream")
+        if stream_flag is not None and not isinstance(stream_flag, bool):
+            return _error_response(400, "stream must be a boolean")
 
         # Selection + request context captured at admission (real
         # requests are always honored - probe state never gates
@@ -817,24 +924,38 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
         # The admission snapshot freezes AFTER policy resolution: the
         # admitted order is what the request keeps. A reload swap NEVER
         # reaches an admitted request: it completes on its frozen
-        # snapshot.
-        context = _admission_context(presented, candidates, current.groups)
-        body = dict(payload)
-        body["model"] = context.mapped_model
+        # snapshot - the destination-call timeouts included (read from
+        # the same snapshot, frozen with the candidate set).
+        context = _admission_context(
+            presented,
+            candidates,
+            current.groups,
+            current.connect_timeout_seconds,
+            current.inference_read_timeout_seconds,
+        )
+        # One body per admitted candidate: each attempt carries the
+        # concrete model ID its own destination serves (a presented
+        # name can span destinations with different IDs).
+        bodies = [dict(payload, model=model_id) for model_id in context.mapped_models]
         try:
             # The admitted order is the routing order: every candidate
             # rides the failover transport (the snapshot freezes the
             # candidate set).
             return await _route_chat(
                 context,
-                body,
+                bodies,
                 presented=presented,
                 is_stream=bool(payload.get("stream")),
                 registry=current.registry,
                 transport=transport,
-                connect_timeout=connect_timeout_seconds,
-                read_timeout=inference_read_timeout_seconds,
             )
+        except RequestSerializationError:
+            # The request body cannot be serialized for forwarding (a
+            # non-finite number, an overflowing exponent, an
+            # unencodable surrogate): a CLIENT input error - sanitized
+            # 400, never a raw 500, never a failover (the body is the
+            # same for every candidate).
+            return _error_response(400, "request body cannot be serialized")
         except AllCandidatesUnreachable as exc:
             # All-down: 503 with the registry's OpenAI-style body -
             # never a fabricated 200/SSE.
@@ -854,10 +975,7 @@ def create_gateway_app(  # noqa: PLR0913, PLR0915 -- the assembly wires every fa
             return _error_response(
                 503, "destination credentials unavailable", err_type="server_error"
             )
-        except httpx.HTTPError as exc:
-            # Non-connect transport failures never escape as raw 500s /
-            # dead streams: OpenAI-shaped 502/504 (ConnectError/
-            # ConnectTimeout never reach here - failover consumes them).
-            return _transport_error_response(exc)
+        except (httpx.HTTPError, _ResponseSerializationError) as exc:
+            return _destination_error_response(exc)
 
     return app

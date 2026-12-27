@@ -182,8 +182,14 @@ def merge_providers(
     intact (the contract _bake_config documents).
     Identity is the origin either way."""
     declared = list(destinations)
-    known = {d.base_url for d in declared}
-    ids = {d.id for d in declared}
+    # The DECLARED origin set stays separate from origins added during
+    # this merge: a declared destination's origin keeps its precedence
+    # over the merge, and a declared NAME conflict is resolved against
+    # the declared config - never absorbed by a sibling the merge just
+    # added. Provider order therefore cannot change the outcome.
+    declared_origins = {d.base_url for d in declared}
+    declared_ids = {d.id for d in declared}
+    added_origins = set()
     added, names, notices, dropped = [], [], [], []
     for name, entry in providers.items():
         url = entry.get("base_url")
@@ -196,27 +202,34 @@ def merge_providers(
             # forms) is dropped by origin normalization and NOT
             # reconstructed in request_url, so routing could change -
             # warn. The standard /v1 root is lossless (origin + /v1 ==
-            # the ingested URL) and does NOT warn.
+            # the ingested URL) and does NOT warn. The warning names
+            # the field and the reason and carries the safe normalized
+            # origin only - the raw path is never echoed.
             notices.append(
-                f"opencode provider {name!r}: base URL carries a path ({path!r}); normalized to origin {origin!r}"
+                f"opencode provider {name!r}: base URL carries a path; normalized to origin {origin!r}"
             )
-        if origin in known:
-            continue  # anchored to that destination
-        if name in ids:
-            # Name collision with a declared id at a different origin:
-            # the gateway config wins; the provider is dropped (no new
-            # destination) and RECORDED, so the caller excludes it from
-            # the appended blocks and reports the drop.
+        # Declared-origin precedence: a provider whose origin matches a
+        # DECLARED destination is anchored to it (never a new
+        # destination), whatever its name.
+        if origin in declared_origins:
+            continue
+        # Declared-name conflict at a different origin: the gateway
+        # config wins. Resolved BEFORE any merge into a newly-added
+        # sibling, so provider order cannot change the outcome.
+        if name in declared_ids:
             notices.append(
                 f"opencode provider {name!r}: name collides with a declared destination id at a different base URL; the gateway configuration wins"
             )
             dropped.append(name)
             continue
-        # Construction failures (invalid id/URL) PROPAGATE. Origins
-        # created BY this merge also count as known: two providers
-        # sharing an unknown origin become ONE destination (the
-        # candidate-identity rule survives the merge).
+        # Origin matches a sibling added EARLIER in this same merge: the
+        # candidate-identity rule - two providers sharing an unknown
+        # origin become ONE destination (this provider merges into the
+        # earlier one and adds nothing of its own).
+        if origin in added_origins:
+            continue
+        # Construction failures (invalid id/URL) PROPAGATE.
         added.append(Destination(id=name, base_url=origin))
         names.append(name)
-        known.add(origin)
+        added_origins.add(origin)
     return MergeResult(tuple(added), tuple(names), tuple(notices), tuple(dropped))

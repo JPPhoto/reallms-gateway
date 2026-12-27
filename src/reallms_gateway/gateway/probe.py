@@ -29,18 +29,33 @@ State machine (per candidate identity = normalized base URL; the
 current state is read from the registry's health record):
 
 - probe success -> ``alive`` (``last_seen`` = scheduler clock;
-  ``last_attempt`` recorded on EVERY attempt, success or failure).
-- probe failure -> ``dead`` when the candidate was previously
-  ``alive`` or ``dead`` (sticky: fresh evidence of a destination that
-  is down); a candidate never observed ``alive`` stays ``unknown`` -
-  a destination that ignores probes keeps neutral standing and is
-  never permanently demoted for not answering pings. Repeated
-  failures while ``dead`` are silent (anti-spam).
+  ``last_attempt`` recorded on EVERY attempt, success or failure;
+  ``discovery_ok`` set - a successful discovery is observed evidence).
+- probe failure -> reconciled against the CURRENT registry record
+  (the one captured before the fetch await may be stale: a request
+  promotion can land DURING the await). A new positive record keeps
+  its state and ``last_seen`` even when both clock readings coincide.
+  Otherwise: ``dead`` when the candidate was previously ``alive`` or
+  ``dead`` (sticky: fresh evidence of a destination that is down); a
+  candidate never observed ``alive`` stays ``unknown`` - a destination
+  that ignores probes keeps neutral standing and is never permanently
+  demoted for not answering pings. A failed probe is outage evidence
+  ONLY against discovery provenance: a chat-only destination
+  (chat-proven, never successfully discovered) keeps its standing -
+  serving requests without answering probes is not an outage.
+  Repeated failures while ``dead`` are silent (anti-spam).
+- A discovery response carrying an invalid model id (empty,
+  non-string, or not UTF-8-encodable) counts as a probe failure:
+  the catalog is never replaced partially.
 - request success (:func:`promote_served`) -> ``alive`` with
-  ``last_seen`` = now (capability hints preserved). No availability
-  event is emitted for this promotion - limitation: the registry is
-  the live source for is_demoted/presented-view, so routing and view
-  react immediately either way.
+  ``last_seen`` = now and the chat-proven marker set (attempt history,
+  capability hints and discovery evidence preserved). Every successful
+  chat records its evidence - repeated chats keep the record fresh, so
+  a promotion landing during a probe's await is visible to that
+  probe's failure reconcile. No availability event is emitted for this
+  promotion - limitation: the registry is the live source for
+  is_demoted/presented-view, so routing and view react immediately
+  either way.
 
 Availability events: the scheduler emits
 :class:`~reallms_gateway.gateway.disclosure.AvailabilityEvent` ONLY
@@ -116,6 +131,28 @@ def _model_label(models: Iterable[str]) -> str:
     """Deterministic one-line label for a model-set change event."""
     ordered = sorted(models)
     return ", ".join(ordered) if ordered else "(empty)"
+
+
+def _validate_model_ids(identifiers: Iterable[str], base_url: str) -> None:
+    """Discovery ids must be non-empty UTF-8-encodable strings BEFORE
+    they replace the catalog: an empty or lone-surrogate id would
+    poison the presented listing (its JSON serialization fails for
+    the whole response), and a non-string id is not a model id at
+    all. The WHOLE response is refused as malformed - never merged
+    partially."""
+    for model in identifiers:
+        if not isinstance(model, str) or not model:
+            raise adapter.AdapterError(
+                f"malformed models response from {base_url}: "
+                "entry id is not a non-empty string"
+            )
+        try:
+            model.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise adapter.AdapterError(
+                f"malformed models response from {base_url}: "
+                "entry id is not UTF-8 encodable"
+            ) from exc
 
 
 class ProbeScheduler:
@@ -367,9 +404,11 @@ class ProbeScheduler:
         attempt = self._clock()
         try:
             identifiers = await asyncio.wait_for(self._fetch(candidate), self._timeout)
+            _validate_model_ids(identifiers, candidate.base_url)
         except Exception as exc:  # noqa: BLE001 -- advisory only: never fatal
-            self._record_failure(identity, candidate.source, before, exc, attempt)
+            self._record_failure(candidate, exc, attempt, before)
             return
+        latest = self._registry.health(identity)
         refreshed = self._registry.update_models(
             identity, {model: {} for model in identifiers}
         )
@@ -382,12 +421,14 @@ class ProbeScheduler:
                 attempt,
                 current["context"],
                 current["thinking"],
+                chat_proven=latest.chat_proven,
+                discovery_ok=True,
             ),
         )
-        if before.state != HEALTH_ALIVE:
+        if latest.state != HEALTH_ALIVE:
             self._emit(
                 AvailabilityEvent(
-                    candidate.source, "state_transition", before.state, HEALTH_ALIVE
+                    candidate.source, "state_transition", latest.state, HEALTH_ALIVE
                 )
             )
         new_names = frozenset(identifiers)
@@ -420,30 +461,45 @@ class ProbeScheduler:
 
     def _record_failure(
         self,
-        identity: str,
-        source: str,
-        previous: CandidateHealth,
+        candidate: Candidate,
         error: Exception,
         attempt: float,
+        before: CandidateHealth,
     ) -> None:
-        # dead is sticky: alive -> dead on the first failure, and dead
-        # stays dead while failures continue (silent, no spam). A
-        # candidate never observed alive stays unknown - neutral
-        # standing for probe-ignoring destinations. last_attempt
-        # records the failure attempt; last_seen stays SUCCESS-only
-        # (previous record).
-        state = (
-            HEALTH_DEAD
-            if previous.state in (HEALTH_ALIVE, HEALTH_DEAD)
-            else HEALTH_UNKNOWN
-        )
+        # Probes for this identity cannot overlap. Each successful chat
+        # replaces the immutable record, even twice in the same clock tick.
+        identity = candidate.base_url
+        current = self._registry.health(identity)
+        newer_positive = current is not before and current.state == HEALTH_ALIVE
+        # A failed probe is outage evidence ONLY against discovery
+        # provenance: a chat-only destination (chat-proven, never
+        # successfully discovered) keeps its standing - not answering
+        # pings is not proof of outage for a server that serves
+        # requests. Every other standing moves to dead (sticky while
+        # failures continue); a candidate never observed alive stays
+        # unknown - neutral standing for probe-ignoring destinations.
+        # last_attempt records the failure attempt; last_seen stays
+        # SUCCESS-only.
+        chat_only = current.chat_proven and not current.discovery_ok
+        if newer_positive or chat_only:
+            state = current.state
+        elif current.state in (HEALTH_ALIVE, HEALTH_DEAD):
+            state = HEALTH_DEAD
+        else:
+            state = HEALTH_UNKNOWN
         self._registry.set_health(
             identity,
             CandidateHealth(
-                state, previous.last_seen, attempt, previous.context, previous.thinking
+                state,
+                current.last_seen,
+                attempt,
+                current.context,
+                current.thinking,
+                current.chat_proven,
+                current.discovery_ok,
             ),
         )
-        if state != previous.state:
+        if state != current.state:
             message = (
                 f"probe timed out after {self._timeout}s"
                 if isinstance(error, TimeoutError)
@@ -451,7 +507,11 @@ class ProbeScheduler:
             )
             self._emit(
                 AvailabilityEvent(
-                    source, "state_transition", previous.state, state, reason=message
+                    candidate.source,
+                    "state_transition",
+                    current.state,
+                    state,
+                    reason=message,
                 )
             )
 
@@ -470,16 +530,17 @@ def promote_served(
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
     """Request-success promotion: a completed (2xx) request is direct
-    liveness evidence for its serving candidate - flip the health
-    record to ``alive`` (``last_seen`` = now; capability hints and the
-    attempt history preserved). Already alive: NO-OP, no registry
-    write on the hot path. No availability event emission - limitation:
-    the registry is the live source for is_demoted / presented-view, so
-    routing and the view react immediately either way; the sink simply
-    does not narrate this promotion."""
+    liveness evidence for its serving candidate - the record flips to
+    ``alive`` with ``last_seen`` = now and the chat-proven marker set
+    (attempt history, capability hints and discovery evidence
+    preserved). Every successful chat records its evidence (repeated
+    chats keep the record fresh), so a promotion landing during a
+    probe's await is visible to that probe's failure reconcile. No
+    availability event emission - limitation: the registry is the live
+    source for is_demoted / presented-view, so routing and the view
+    react immediately either way; the sink simply does not narrate
+    this promotion."""
     previous = registry.health(candidate.base_url)
-    if previous.state == HEALTH_ALIVE:
-        return
     registry.set_health(
         candidate.base_url,
         CandidateHealth(
@@ -488,5 +549,7 @@ def promote_served(
             previous.last_attempt,
             previous.context,
             previous.thinking,
+            chat_proven=True,
+            discovery_ok=previous.discovery_ok,
         ),
     )
