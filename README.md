@@ -661,6 +661,19 @@ to be readable inside the container.
 
 ## Development
 
+Common development checks can be run using the root `Makefile`:
+
+```bash
+make test
+make lint
+make format
+make type
+make jscpd
+make coverage
+```
+
+The coverage target requires `pytest-cov` (tracked in issue #3).
+
 ```bash
 .venv/bin/python -m pytest -q                 # full suite
 .venv/bin/ruff check .                        # lint gate (CI runs it)
