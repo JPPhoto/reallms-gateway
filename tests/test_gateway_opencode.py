@@ -1125,7 +1125,7 @@ def test_bake_nonascii_provider_name_ascii_output_does_not_raise(tmp_path, monke
     rc = entry.main(["--config", str(config_path), "--merge-opencode-config", str(oc)])
     assert rc == 0, "an output-encoding failure must not raise or exit 2"
     # the bake committed: the provider block is on disk
-    assert provider in config_path.read_text()
+    assert provider in config_path.read_text(encoding="utf-8")
     # the report still landed, ASCII-safe (the raw name was escaped)
     assert reported, "the summary must still be emitted after encoding"
     assert provider not in reported[0]
