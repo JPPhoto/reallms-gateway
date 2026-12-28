@@ -562,3 +562,45 @@ def test_full_example_config_loads(tmp_path):
     assert config.max_request_bytes == 16 * 1024 * 1024
     assert config.body_read_timeout_seconds == 30.0
     assert config.gateway_upstream_api_key == "upstream"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "gateway = 1\n",
+        "[gateway]\nhost = 123\n",
+        '[gateway]\nhost = ""\n',
+        "[gateway]\nport = true\n",
+        '[gateway]\nport = "8083"\n',
+        "[gateway]\nport = 1.5\n",
+        "[gateway]\nmax_request_mib = true\n",
+        '[gateway]\nmax_request_mib = "16"\n',
+        '[gateway]\nbody_read_timeout_seconds = "30"\n',
+        "[gateway]\nbody_read_timeout_seconds = true\n",
+        "[gateway]\nconnect_timeout_seconds = inf\n",
+        "[gateway]\nheartbeat_interval_seconds = nan\n",
+        "[gateway]\ndegradation_policy = 1\n",
+        "[gateway]\nselection_policy = 1\n",
+        '[gateway]\nmodel_groups = "x"\n',
+        "[gateway]\ndestinations = []\n",
+        "[gateway]\nupstream = []\n",
+        "[gateway]\nselection_policy_overrides = []\n",
+        '[gateway.model_groups]\ng = ""\n',
+        "[gateway.model_groups]\ng = 1\n",
+        '[gateway.model_groups]\ng = "regex:["\n',
+        "[gateway.destinations]\nd = 1\n",
+        "[gateway.destinations.d]\nbase_url = 1\n",
+        "[gateway.destinations.d]\napi_key_file = 1\n",
+        '[gateway.destinations.d]\napi_key_file = ""\n',
+        "[gateway.destinations.d]\npriority = true\n",
+        "[gateway.destinations.d]\npriority = 1.5\n",
+        "[gateway.destinations.d]\nunknown = 1\n",
+        "[gateway.upstream]\napi_key_file = 1\n",
+        "[gateway.upstream]\nunknown = 1\n",
+        "[gateway.model_keys]\nm = 1\n",
+        '[gateway.model_keys]\nm = ""\n',
+    ],
+)
+def test_wrong_type_and_defensive_branches_are_config_errors(tmp_path, text):
+    with pytest.raises(ConfigError):
+        load_config(write(tmp_path, text))

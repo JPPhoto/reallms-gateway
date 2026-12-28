@@ -36,11 +36,17 @@ you open a pull request:
 
 ```bash
 .venv/bin/python -m pytest -q
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy
 npx --yes jscpd@5.4.3 src tests --min-tokens 50 --exit-code
 ```
 
-The first is the test suite; the second is the copy-paste gate, which fails on
-duplicated code. Every tracked text file must also end with a trailing newline;
+With the virtual environment activated, the Makefile wraps these checks as
+`make test`, `make lint`, `make format-check`, `make typecheck`, and
+`make jscpd` (or all of them as `make check`), and adds `make coverage` for a
+coverage report. The first command is the test suite; the last is the
+copy-paste gate, which fails on duplicated code. Every tracked text file must also end with a trailing newline;
 the CI gate rejects files that do not.
 
 The suite never contacts a real backend. Write tests against fakes or loopback
