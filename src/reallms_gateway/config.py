@@ -219,7 +219,10 @@ def _read_key(path: Path, label: str) -> str:
     # come from files only; the value is never logged. Decoding is
     # explicit UTF-8: invalid bytes are a clean ConfigError naming the
     # file (the content is never quoted), never a UnicodeDecodeError
-    # escaping the loader in either CLI mode.
+    # escaping the loader in either CLI mode. A byte-order mark is
+    # refused too (the destination-key boundary does the same): left
+    # in, it would fold into the required key and the key as written
+    # in the file could never authenticate.
     if not path.is_file():
         raise ConfigError(f"{label}: key file not found: {path}")
     try:
@@ -230,6 +233,8 @@ def _read_key(path: Path, label: str) -> str:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise ConfigError(f"{label}: key file {path} is not valid UTF-8") from None
+    if text.startswith("\ufeff"):
+        raise ConfigError(f"{label}: key file {path} has a UTF-8 byte-order mark")
     for line in text.splitlines():
         if line.strip():
             return line.strip()
