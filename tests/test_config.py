@@ -248,6 +248,25 @@ def test_destination_key_bom_refused_at_load(tmp_path):
         load_config(write(tmp_path, _dest_config(), keys=False))
 
 
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        '[gateway.upstream]\napi_key_file = "upstream-key.txt"\n',
+        '[gateway.upstream.model_keys]\nqwen = "upstream-key.txt"\n',
+    ],
+)
+def test_upstream_key_bom_refused_at_load(tmp_path, upstream):
+    # The client-facing key surface gets the same boundary refusal as
+    # destination keys: a BOM would otherwise be folded into the
+    # required key, so the key as written in the file could never
+    # authenticate (every request a 401 with no hint why).
+    (tmp_path / "upstream-key.txt").write_bytes(
+        "\ufeffupstream-secret\n".encode("utf-8")
+    )
+    with pytest.raises(ConfigError, match="byte-order mark"):
+        load_config(write(tmp_path, MINIMAL + "\n" + upstream, keys=False))
+
+
 def test_destination_key_non_ascii_not_header_encodable_refused(tmp_path):
     # The key is sent as an HTTP header value (ASCII-encodable at the
     # HTTP client layer): a valid-UTF-8 but non-ASCII key would fail at
